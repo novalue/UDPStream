@@ -1,0 +1,31 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio 2013
+VisualStudioVersion = 12.0.30110.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "UDPStream", "UDPStream\UDPStream.vcxproj", "{16AD8560-8963-4698-8DC6-5DF4B0003EF5}"
+	ProjectSection(ProjectDependencies) = postProject
+		{BDED73D6-AB2F-4A36-8C78-69050BB836BA} = {BDED73D6-AB2F-4A36-8C78-69050BB836BA}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "nVWork", "nVWork\nVWork.vcxproj", "{BDED73D6-AB2F-4A36-8C78-69050BB836BA}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Win32 = Debug|Win32
+		Release|Win32 = Release|Win32
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{16AD8560-8963-4698-8DC6-5DF4B0003EF5}.Debug|Win32.ActiveCfg = Debug|Win32
+		{16AD8560-8963-4698-8DC6-5DF4B0003EF5}.Debug|Win32.Build.0 = Debug|Win32
+		{16AD8560-8963-4698-8DC6-5DF4B0003EF5}.Release|Win32.ActiveCfg = Release|Win32
+		{16AD8560-8963-4698-8DC6-5DF4B0003EF5}.Release|Win32.Build.0 = Release|Win32
+		{BDED73D6-AB2F-4A36-8C78-69050BB836BA}.Debug|Win32.ActiveCfg = Debug|Win32
+		{BDED73D6-AB2F-4A36-8C78-69050BB836BA}.Debug|Win32.Build.0 = Debug|Win32
+		{BDED73D6-AB2F-4A36-8C78-69050BB836BA}.Release|Win32.ActiveCfg = Release|Win32
+		{BDED73D6-AB2F-4A36-8C78-69050BB836BA}.Release|Win32.Build.0 = Release|Win32
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
