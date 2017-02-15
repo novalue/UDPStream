@@ -3,7 +3,7 @@
 
 #include "NetWork.h"
 
-gNetWork::gNetWork() {
+tNetWork::tNetWork() {
 	WSADATA WsaData;
 
 	if(WSAStartup(MAKEWORD(2, 2), &WsaData) != NO_ERROR) {
@@ -11,11 +11,10 @@ gNetWork::gNetWork() {
 		WSACleanup();
 	}
 }
-gNetWork::~gNetWork() {
+
+tNetWork::~tNetWork() {
 	WSACleanup();
 }
-
-tNetWork::tNetWork() {}
 
 /////////////////////////////////////////////////////////////////////////////
 
@@ -39,7 +38,7 @@ void tNetWork::setUpUDP() {
 			if((serverSock_UDPv4 = socket(AF_INET, SOCK_DGRAM, 0)) == INVALID_SOCKET)
 				MessageBox(NULL, "serverSock_UDPv4 can't be initialized !", "ERROR", MB_OK);
 		}
-
+		
 		if(_IPv == IPv4v6 || _IPv == IPv6) {
 			if((serverSock_UDPv6 = socket(AF_INET6, SOCK_DGRAM, 0)) == INVALID_SOCKET)
 				MessageBox(NULL, "serverSock_UDPv6 can't be initialized !", "ERROR", MB_OK);
@@ -56,18 +55,15 @@ void tNetWork::setUpCheck() {
 	}
 }
 
-void tNetWork::SetUp(sockInfo _sInfo, int conType, int IPv) {
+void tNetWork::SetUp(sockInfo* _sInfo, int conType, int IPv) {
 	_IPv = IPv;
 	_CType = conType;
-	_SInfo = _sInfo;
+	memcpy(&_SInfo, _sInfo, sizeof(sockInfo));
 
 	setUpTCP();
 	setUpUDP();
 	setUpCheck();
 }
-
-/////////////////////////////////////////////////////////////////////////////
-tNetWork::~tNetWork() {}
 
 /////////////////////////////////////////////////////////////////////////////
 void tNetWork::setSrvAddr(int port) {

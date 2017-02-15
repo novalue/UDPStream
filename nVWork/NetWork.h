@@ -30,32 +30,24 @@ struct sockInfo {
 	HWND _HWindow_UDPv6;
 
 	// Message code to be identified in HWND
-	UINT _WMSocket_TCPv4;
-	UINT _WMSocket_UDPv4;
+	UINT _WMSocket_TCPv4 = 0;
+	UINT _WMSocket_UDPv4 = 0;
 
-	UINT _WMSocket_TCPv6;
-	UINT _WMSocket_UDPv6;
+	UINT _WMSocket_TCPv6 = 0;
+	UINT _WMSocket_UDPv6 = 0;
 
 	DLLEXPORT sockInfo() {}
-	DLLEXPORT sockInfo(HWND _HWS_TCPv4, HWND _HWS_UDPv4, HWND _HWS_TCPv6, HWND _HWS_UDPv6,
-				UINT _WMS_TCPv4, UINT _WMS_UDPv4, UINT _WMS_TCPv6, UINT _WMS_UDPv6) {
-
-		_HWindow_TCPv4 = _HWS_TCPv4;
-		_HWindow_UDPv4 = _HWS_UDPv4;
-		_HWindow_TCPv6 = _HWS_TCPv6;
-		_HWindow_UDPv6 = _HWS_UDPv6;
+	DLLEXPORT sockInfo(HWND _HWS, UINT _WMS_TCPv4, UINT _WMS_UDPv4, UINT _WMS_TCPv6, UINT _WMS_UDPv6) {
+		_HWindow_TCPv4 = _HWS;
+		_HWindow_UDPv4 = _HWS;
+		_HWindow_TCPv6 = _HWS;
+		_HWindow_UDPv6 = _HWS;
 
 		_WMSocket_TCPv4 = _WMS_TCPv4;
 		_WMSocket_UDPv4 = _WMS_UDPv4;
 		_WMSocket_TCPv6 = _WMS_TCPv6;
 		_WMSocket_UDPv6 = _WMS_UDPv6;
 	}
-};
-
-class gNetWork {
-public:
-	DLLEXPORT gNetWork();
-	DLLEXPORT ~gNetWork();
 };
 
 class  tNetWork {
@@ -100,7 +92,7 @@ public:
 	DLLEXPORT tNetWork();
 	DLLEXPORT ~tNetWork();
 
-	void DLLEXPORT SetUp(sockInfo _sInfo, int, int);
+	void DLLEXPORT SetUp(sockInfo* _sInfo, int, int);
 	void DLLEXPORT Create(int port);
 	void DLLEXPORT Connect(char* host, int port);
 	void DLLEXPORT Accept();
