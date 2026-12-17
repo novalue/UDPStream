@@ -3,10 +3,9 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 
-#include "Tools/nv_list.h"
-#include "Tools/nv_map.h"
-#include "Tools/nv_string.h"
 #include "Tools/nv_types.h"
+
+#include "Tools/type_string.h"
 
 #include "Tools/Core/fsm.h"
 
@@ -112,9 +111,9 @@ class Network {
 
 	struct event_info {
 		// Event type (1 byte)
-		u8 Type;
+		uint8_t Type;
 		// Event data (variable length)
-		nv_string Data;
+		nv::string Data;
 	};
 
 	enum class STATES_E : u8 {

@@ -3,7 +3,7 @@
 
 #include "NetWork.h"
 #include "Packets/network_packet_header.h"
-#include "Tools/nv_string.h"
+#include "Tools/type_string.h"
 
 #include "ClockDrift.h"
 
@@ -57,7 +57,7 @@ void Network::LogIssue(std::string const& iMessageFormat, VArgs&& ... iArgs) {
 
 	clockDrift.Monitor();
 	for (size_t i = 0; i < 100000000; i++) {
-		nv_string message = SFormat(iMessageFormat.c_str(), iArgs...);
+		nv::string message = nv::string::Format(iMessageFormat, iArgs...);
 	}
 	clockDrift.Compute();
 	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());
@@ -71,7 +71,7 @@ void Network::LogIssue(std::string const& iMessageFormat, VArgs&& ... iArgs) {
 
 	clockDrift.Monitor();
 	for (size_t i = 0; i < 100000000; i++) {
-		nv_string message = SFormat(iMessageFormat.c_str(), iArgs...);
+		nv::string message = nv::string::Format(iMessageFormat, iArgs...);
 	}
 	clockDrift.Compute();
 	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());

@@ -16,8 +16,6 @@
 #include "NetWork.h"
 #include "ClockDrift.h"
 
-#include "Tools/nv_string.h"
-
 //static network Network = {};
 
 _Use_decl_annotations_

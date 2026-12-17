@@ -4,6 +4,7 @@
 #define _NV_TYPES_H
 
 #include <sal.h>
+#include <stdint.h>
 
 typedef unsigned __int8 u8;
 typedef unsigned __int16 u16;
@@ -32,13 +33,13 @@ typedef i64(__stdcall* PROC)();
 typedef struct { int unused; } *IntPtr;
 #endif
 
-typedef enum: byte {
+typedef enum: uint8_t {
 	SIG_CLOSE,
 	SIG_RUNNING,
 	SIG_IDLE
 } SIGNAL;
 
-enum NatureType: byte {
+enum NatureType: uint8_t {
 	NT_WORLD,
 	NT_ITEM,
 	NT_LIGHTING,

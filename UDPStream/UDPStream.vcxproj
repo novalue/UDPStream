@@ -84,10 +84,11 @@
     <ClInclude Include="Tools\Core\enum.h" />
     <ClInclude Include="Tools\Core\fsm.h" />
     <ClInclude Include="Tools\Core\fsm_graph.h" />
-    <ClInclude Include="Tools\nv_list.h" />
-    <ClInclude Include="Tools\nv_map.h" />
-    <ClInclude Include="Tools\nv_string.h" />
     <ClInclude Include="Tools\nv_types.h" />
+    <ClInclude Include="Tools\type_list.h" />
+    <ClInclude Include="Tools\type_map.h" />
+    <ClInclude Include="Tools\type_set.h" />
+    <ClInclude Include="Tools\type_string.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
