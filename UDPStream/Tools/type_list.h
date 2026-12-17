@@ -10,16 +10,18 @@
 //   nv::list<SOCKET> clients;
 //   clients.Add(socket);
 //   for (SOCKET client : clients) { ... }
-//   const uint64_t index = clients.Find(socket);
-//   if (index != clients.NotFound) clients.RemoveAtUnordered(index);       // moves the last element into the gap
+//   clients.RemoveUnordered(socket);                  // moves the last element into the gap instead of shifting
 //
 //   nv::list<uint32_t, nv::ListKind::UniqueSorted> identifiers = { 5, 1, 3, 1 };  // 1 3 5
 //   identifiers.AddRange(receivedIdentifiers);                                  // any container or array
 //
-// Searching is a binary search for the sorted kinds and a linear scan otherwise. Elements that are trivially copyable
-// grow with realloc and shift with memmove; other elements are moved one by one.
-// Adding one element to a sorted kind moves every element after it; for many elements at once use AddRange, which
-// sorts the new elements a single time and merges them in.
+// Searching is a binary search for the sorted kinds and a vectorized scan otherwise. Elements that are trivially
+// copyable grow with realloc, shift with memmove and are copied from arrays with memcpy; other elements are moved one
+// by one. Remove removes the first equal element only; RemoveAll removes every equal element.
+// Adding one element to a sorted kind moves every element after it, unless it goes at the end: adding in order costs
+// a single comparison. For many elements at once use AddRange, which sorts the new elements a single time (a linear
+// radix sort for integers) and merges them in. When single adds and removes keep coming into a sorted collection of
+// thousands of elements, nv::set (type_set.h) is faster.
 // Only Collection lists give modifiable access to their elements: changing an element of a sorted or unique list
 // could break its order or uniqueness. To change one, remove it and add the new value.
 
@@ -30,6 +32,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -49,6 +52,9 @@ template <class Element, ListKind Kind = ListKind::Collection>
 class list {
 	static_assert(std::is_object_v<Element> && !std::is_const_v<Element> && !std::is_volatile_v<Element>, "nv::list: elements must be non-const, non-volatile objects");
 	static_assert(alignof(Element) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__, "nv::list: over-aligned elements are not supported");
+
+	template <class, ListKind>
+	friend class list;
 
 public:
 	static constexpr uint64_t NotFound = UINT64_MAX;
@@ -135,32 +141,43 @@ public:
 	uint64_t Add(const Element& element) { return AddElement(element); }
 	uint64_t Add(Element&& element) { return AddElement(std::move(element)); }
 
-	// Adds every element of 'elements' (any container or array) and returns how many were added. Sorted kinds sort the
-	// new elements once and merge them in, instead of moving the list for each one; equal elements keep the order they
-	// were added in, and unique kinds keep the first of equal elements.
+	// Adds every element of 'elements' (any container or array) and returns how many were added. Arrays of the same
+	// trivially copyable type are copied with memcpy. Sorted kinds sort the new elements once and merge them in, instead
+	// of moving the list for each one; equal elements keep the order they were added in, and unique kinds keep the
+	// first of equal elements.
 	template <class Range>
 	uint64_t AddRange(const Range& elements) requires std::is_constructible_v<Element, decltype(*std::begin(std::declval<const Range&>()))> {
-		if constexpr (std::is_same_v<Range, list>) {
-			if (&elements == this) {
-				const list elementsCopy(elements);
-				return AddRange(elementsCopy);
+		using SourceIterator = decltype(std::begin(elements));
+		constexpr bool IsSameTypeArray = std::contiguous_iterator<SourceIterator> && std::is_same_v<SourceIterator, decltype(std::end(elements))> &&
+										 std::is_same_v<std::iter_value_t<SourceIterator>, Element>;
+		if constexpr (IsSameTypeArray) {
+			const Element* const source = std::to_address(std::begin(elements));
+			const uint64_t sourceCount = static_cast<uint64_t>(std::end(elements) - std::begin(elements));
+			// Growing would move the elements of this list that 'elements' is part of.
+			if (sourceCount != 0 && PointsIntoElements(source)) {
+				list<Element> sourceCopy;
+				sourceCopy.AppendElements(source, sourceCount);
+				return AddRange(sourceCopy);
 			}
 		}
 
 		const uint64_t previousCount = ElementCount;
 		if constexpr (Kind == ListKind::Unique) {
-			for (const auto& element : elements) AddElement(Element(element));
-		} else {
-			if constexpr (requires { std::size(elements); }) GrowToFit(ElementCount + static_cast<uint64_t>(std::size(elements)));
-			for (const auto& element : elements) ConstructLast(element);
-
-			if constexpr (IsSorted) {
-				Element* const firstAdded = ElementPointer + previousCount;
-				Element* const end = ElementPointer + ElementCount;
-				std::stable_sort(firstAdded, end);
-				std::inplace_merge(ElementPointer, firstAdded, end);
-				if constexpr (IsUnique) DestroyElementsFrom(static_cast<uint64_t>(std::unique(ElementPointer, end) - ElementPointer));
+			for (const auto& element : elements) {
+				if constexpr (std::is_same_v<std::remove_cvref_t<decltype(element)>, Element>) {
+					AddElement(element);
+				} else {
+					AddElement(Element(element));
+				}
 			}
+		} else {
+			if constexpr (IsSameTypeArray) {
+				AppendElements(std::to_address(std::begin(elements)), static_cast<uint64_t>(std::end(elements) - std::begin(elements)));
+			} else {
+				if constexpr (requires { std::size(elements); }) GrowToFit(ElementCount + static_cast<uint64_t>(std::size(elements)));
+				for (const auto& element : elements) ConstructLast(element);
+			}
+			if constexpr (IsSorted) MergeElementsFrom(previousCount);
 		}
 		return ElementCount - previousCount;
 	}
@@ -207,41 +224,47 @@ public:
 	bool Contains(const Element& element) const { return Find(element) != NotFound; }
 
 	// ------------------------------------------------------------------ removing
+	// Removes the first element equal to 'element', keeping the order of the others. Returns false when there is none.
+	bool Remove(const Element& element) {
+		const uint64_t index = Find(element);
+		if (index == NotFound) return false;
+		RemoveRange(index, 1);
+		return true;
+	}
+
+	// Removes the first element equal to 'element' by moving the last element into its place: nothing shifts, but the
+	// order changes. Returns false when there is none.
+	bool RemoveUnordered(const Element& element) requires (!IsSorted) {
+		const uint64_t index = Find(element);
+		if (index == NotFound) return false;
+		RemoveAtUnordered(index);
+		return true;
+	}
+
 	// Removes every element equal to 'element', keeping the order of the others. Returns how many were removed.
-	uint64_t Remove(const Element& element) {
+	uint64_t RemoveAll(const Element& element) {
 		if constexpr (IsUnique) {
-			const uint64_t index = Find(element);
-			if (index == NotFound) return 0;
-			RemoveRange(index, 1);
-			return 1;
+			return Remove(element) ? 1 : 0;
 		} else if constexpr (IsSorted) {
 			const uint64_t firstIndex = FirstPositionNotBefore(element);
-			uint64_t endIndex = firstIndex;
-			while (endIndex < ElementCount && ElementPointer[endIndex] == element) ++endIndex;
+			const uint64_t endIndex = FirstPositionAfter(element);
 			RemoveRange(firstIndex, endIndex - firstIndex);
 			return endIndex - firstIndex;
 		} else {
 			// The comparison must not see 'element' change while the list moves its elements.
 			if (PointsIntoElements(&element)) {
 				const Element elementCopy(element);
-				return Remove(elementCopy);
+				return RemoveAll(elementCopy);
 			}
-			return RemoveMatching([&element](const Element& candidate) { return candidate == element; });
+			// std::remove is vectorized for simple types such as integers and pointers, and moves nothing when no element is equal.
+			return RemoveFrom(std::remove(ElementPointer, ElementPointer + ElementCount, element));
 		}
 	}
 
 	// Removes every element for which 'isMatch(element)' is true, keeping the order of the others. Returns how many were removed.
 	template <class Predicate>
 	uint64_t RemoveMatching(Predicate&& isMatch) {
-		uint64_t keptCount = 0;
-		for (uint64_t index = 0; index < ElementCount; ++index) {
-			if (isMatch(static_cast<const Element&>(ElementPointer[index]))) continue;
-			if (keptCount != index) ElementPointer[keptCount] = std::move(ElementPointer[index]);
-			++keptCount;
-		}
-		const uint64_t removedCount = ElementCount - keptCount;
-		DestroyElementsFrom(keptCount);
-		return removedCount;
+		return RemoveFrom(std::remove_if(ElementPointer, ElementPointer + ElementCount, [&isMatch](const Element& element) { return static_cast<bool>(isMatch(element)); }));
 	}
 
 	// Keeps the order of the other elements by moving the following ones back one place.
@@ -278,12 +301,9 @@ public:
 	}
 
 	// ------------------------------------------------------------------ comparison
+	// std::equal compares simple types such as integers and pointers with a single memcmp.
 	friend bool operator==(const list& left, const list& right) {
-		if (left.ElementCount != right.ElementCount) return false;
-		for (uint64_t index = 0; index < left.ElementCount; ++index) {
-			if (!(left.ElementPointer[index] == right.ElementPointer[index])) return false;
-		}
-		return true;
+		return left.ElementCount == right.ElementCount && std::equal(left.begin(), left.end(), right.begin());
 	}
 
 private:
@@ -307,14 +327,92 @@ private:
 
 	// The list must be empty.
 	void CopyElementsFrom(const list& source) {
-		if (source.ElementCount == 0) return;
 		Reserve(source.ElementCount);
+		AppendElements(source.ElementPointer, source.ElementCount);
+	}
+
+	// 'source' must not point into this list.
+	void AppendElements(const Element* source, uint64_t sourceCount) {
+		if (sourceCount == 0) return;
+		GrowToFit(ElementCount + sourceCount);
 		if constexpr (IsTriviallyCopyable) {
-			memcpy(ElementPointer, source.ElementPointer, source.ElementCount * sizeof(Element));
+			memcpy(ElementPointer + ElementCount, source, sourceCount * sizeof(Element));
+			ElementCount += sourceCount;
 		} else {
-			for (uint64_t index = 0; index < source.ElementCount; ++index) ::new (static_cast<void*>(ElementPointer + index)) Element(source.ElementPointer[index]);
+			for (uint64_t index = 0; index < sourceCount; ++index, ++ElementCount) ::new (static_cast<void*>(ElementPointer + ElementCount)) Element(source[index]);
 		}
-		ElementCount = source.ElementCount;
+	}
+
+	// Sorts the elements from 'firstAddedIndex' onwards and merges them with the sorted ones before. The work that cannot
+	// change anything is skipped: sorting new elements that are already in order, and merging when they all come after
+	// the old ones.
+	void MergeElementsFrom(uint64_t firstAddedIndex) {
+		Element* const firstAdded = ElementPointer + firstAddedIndex;
+		Element* const end = ElementPointer + ElementCount;
+		if (firstAdded == end) return;
+		if (!std::is_sorted(firstAdded, end)) {
+			// Equal integers, enums or pointers cannot be told apart, so their order does not need to be kept.
+			if constexpr (IsRadixSortable) {
+				if (static_cast<uint64_t>(end - firstAdded) >= RadixSortMinimumCount) {
+					RadixSort(firstAdded, static_cast<uint64_t>(end - firstAdded));
+				} else {
+					std::sort(firstAdded, end);
+				}
+			} else if constexpr (std::is_enum_v<Element> || std::is_pointer_v<Element>) {
+				std::sort(firstAdded, end);
+			} else {
+				std::stable_sort(firstAdded, end);
+			}
+		}
+		const bool needsMerge = firstAddedIndex != 0 && *firstAdded < firstAdded[-1];
+		if (needsMerge) std::inplace_merge(ElementPointer, firstAdded, end);
+		if constexpr (IsUnique) {
+			// Without a merge, duplicates can only be among the new elements or next to the last old one.
+			Element* const uniqueFrom = needsMerge || firstAddedIndex == 0 ? ElementPointer : firstAdded - 1;
+			DestroyElementsFrom(static_cast<uint64_t>(std::unique(uniqueFrom, end) - ElementPointer));
+		}
+	}
+
+	static constexpr bool     IsRadixSortable = std::is_integral_v<Element> && !std::is_same_v<Element, bool>;
+	static constexpr uint64_t RadixSortMinimumCount = 1024;
+
+	// Sorts integers one byte at a time, lowest byte first: linear time instead of n log n. A byte that is the same
+	// in every element is skipped.
+	static void RadixSort(Element* elements, uint64_t count) requires IsRadixSortable {
+		using Key = std::make_unsigned_t<Element>;
+		// Flipping the sign bit puts negative numbers before positive ones.
+		constexpr Key SignFlip = std::is_signed_v<Element> ? static_cast<Key>(Key(1) << (sizeof(Element) * 8 - 1)) : Key(0);
+		Element* const buffer = static_cast<Element*>(malloc(count * sizeof(Element)));
+		if (buffer == nullptr) {
+			std::sort(elements, elements + count);
+			return;
+		}
+
+		uint64_t byteCounts[sizeof(Element)][256] = {};
+		for (uint64_t index = 0; index < count; ++index) {
+			const Key key = static_cast<Key>(static_cast<Key>(elements[index]) ^ SignFlip);
+			for (uint32_t byteIndex = 0; byteIndex < sizeof(Element); ++byteIndex) ++byteCounts[byteIndex][(key >> (byteIndex * 8)) & 0xFF];
+		}
+
+		Element* source = elements;
+		Element* destination = buffer;
+		for (uint32_t byteIndex = 0; byteIndex < sizeof(Element); ++byteIndex) {
+			uint64_t* const counts = byteCounts[byteIndex];
+			if (counts[(static_cast<Key>(static_cast<Key>(source[0]) ^ SignFlip) >> (byteIndex * 8)) & 0xFF] == count) continue;
+			uint64_t offset = 0;
+			for (uint32_t byteValue = 0; byteValue < 256; ++byteValue) {
+				const uint64_t byteValueCount = counts[byteValue];
+				counts[byteValue] = offset;
+				offset += byteValueCount;
+			}
+			for (uint64_t index = 0; index < count; ++index) {
+				const Key key = static_cast<Key>(static_cast<Key>(source[index]) ^ SignFlip);
+				destination[counts[(key >> (byteIndex * 8)) & 0xFF]++] = source[index];
+			}
+			std::swap(source, destination);
+		}
+		if (source != elements) memcpy(elements, source, count * sizeof(Element));
+		free(buffer);
 	}
 
 	void Reallocate(uint64_t newCapacity) {
@@ -347,6 +445,14 @@ private:
 			for (uint64_t index = firstIndex; index < ElementCount; ++index) ElementPointer[index].~Element();
 		}
 		ElementCount = firstIndex;
+	}
+
+	// Destroys the elements from 'newEnd' onwards, which std::remove left moved-from; returns how many there were.
+	uint64_t RemoveFrom(Element* newEnd) noexcept {
+		const uint64_t keptCount = static_cast<uint64_t>(newEnd - ElementPointer);
+		const uint64_t removedCount = ElementCount - keptCount;
+		DestroyElementsFrom(keptCount);
+		return removedCount;
 	}
 
 	template <class... ConstructorArguments>
@@ -426,10 +532,13 @@ private:
 			if (Find(element) != NotFound) return NotFound;
 			return ConstructLast(std::forward<Value>(element));
 		} else if constexpr (Kind == ListKind::CollectionSorted) {
+			if (ElementCount == 0 || !(element < ElementPointer[ElementCount - 1])) return ConstructLast(std::forward<Value>(element));
 			return InsertElementAt(FirstPositionAfter(element), std::forward<Value>(element));
 		} else {
+			if (ElementCount == 0 || ElementPointer[ElementCount - 1] < element) return ConstructLast(std::forward<Value>(element));
+			if (!(element < ElementPointer[ElementCount - 1])) return NotFound;
 			const uint64_t position = FirstPositionNotBefore(element);
-			if (position < ElementCount && ElementPointer[position] == element) return NotFound;
+			if (ElementPointer[position] == element) return NotFound;
 			return InsertElementAt(position, std::forward<Value>(element));
 		}
 	}
@@ -440,8 +549,10 @@ private:
 			const uint64_t index = Find(element);
 			return index != NotFound ? index : ConstructLast(std::forward<Value>(element));
 		} else {
+			if (ElementCount == 0 || ElementPointer[ElementCount - 1] < element) return ConstructLast(std::forward<Value>(element));
+			if (!(element < ElementPointer[ElementCount - 1])) return ElementCount - 1;
 			const uint64_t position = FirstPositionNotBefore(element);
-			if (position < ElementCount && ElementPointer[position] == element) return position;
+			if (ElementPointer[position] == element) return position;
 			return InsertElementAt(position, std::forward<Value>(element));
 		}
 	}
