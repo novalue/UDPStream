@@ -1,29 +1,18 @@
 #include <Windows.h>
-#include <stdlib.h>
 
-#include "NetWork.h"
-
-#include <iostream>
-
-using namespace std;
-
-
-class tWinHdl {
+class CustomWindow {
 public:
-	HWND hWnd;
-
-	bool stateRunning;
-
-	char* wndClass;
-	char* wndTitle;
-
-	// Interfaces
-	tWinHdl(HINSTANCE hInst, LPSTR cmdLine);
-	~tWinHdl();
+	CustomWindow(HINSTANCE hInst, LPSTR cmdLine);
+	~CustomWindow();
 
 	static LRESULT CALLBACK WinProc(HWND hWnd, UINT hMsg, WPARAM wParam, LPARAM lParam);
 
-	bool isRunning();
-	void setRunning(bool isOnRun);
-	void readMSG();
+	bool IsRunning();
+	void Shutdown();
+private:
+	bool m_IsRunning;
+
+	HWND m_WindowHandle;
+	char const* m_WindowClass;
+	char const* m_WindowTitle;
 };

@@ -1,0 +1,1 @@
+dot.exe -Tpng TestX.dot -o graphs/TestX.png
