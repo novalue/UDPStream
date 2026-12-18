@@ -11,14 +11,21 @@ namespace core {
 		void unlock() noexcept {}
 	};
 
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
+	class fsm_definition;
+
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T = fsm_no_lock>
+	class fsm_instance;
+
 	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T = fsm_no_lock>
 	class fsm;
 
+	// Draws one instance: the definition, with the current state, the last guard results and the timer states of the instance.
 	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
-	using FsmGraphFct = void(const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile);
+	using FsmGraphFct = void(const fsm_instance<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile);
 
 	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
-	void DefaultFsmGraphGenerator (const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile) {
+	void DefaultFsmGraphGenerator (const fsm_instance<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile) {
 		auto Escape = [](const std::string& p_Text) -> std::string
 		{
 			std::string result;
@@ -74,7 +81,7 @@ namespace core {
 
 			for (const auto* guard : p_Guards)
 			{
-				if (p_Fsm.GuardStateToString(guard->InternalState) == "OPENED")
+				if (p_Fsm.GuardStateToString(p_Fsm.GuardState(*guard)) == "OPENED")
 				{
 					result << "<TR><TD ALIGN=\"LEFT\" BGCOLOR=\"lightgreen\"><B>" << Escape(guard->Name) << "</B></TD></TR>";
 				}
@@ -212,15 +219,16 @@ namespace core {
 
 		
 
-		auto& m_fsmData = p_Fsm.m_fsmData;
-		auto& m_States = p_Fsm.m_States;
+		const auto& definition = p_Fsm.m_Definition;
+		const auto& m_States = definition.m_States;
+		const std::string graphName = definition.m_Name + " #" + std::to_string(p_Fsm.m_InstanceId);
 
 		p_OutputFile << "digraph FSM {\n";
 		p_OutputFile << "    graph [rankdir=LR, compound=true, fontname=\"Consolas\", bgcolor=\"white\", nodesep=0.7, ranksep=1.0, dpi = 300];\n";
 		p_OutputFile << "    node [shape=plain, fontname=\"Consolas\"];\n";
 		p_OutputFile << "    edge [fontname=\"Consolas\", fontsize=10];\n\n";
 		p_OutputFile << "    label=<\n<TABLE BORDER=\"1\" STYLE=\"ROUNDED\" COLOR=\"#A64D79\" BGCOLOR=\"#F5E6F2\" CELLBORDER=\"0\" CELLSPACING=\"0\" CELLPADDING=\"4\">\n"
-			"<TR><TD><FONT COLOR=\"purple\" POINT-SIZE=\"32\"><B>" << Escape(m_fsmData.Name) << "</B></FONT></TD></TR></TABLE>\n>;\n";
+			"<TR><TD><FONT COLOR=\"purple\" POINT-SIZE=\"32\"><B>" << Escape(graphName) << "</B></FONT></TD></TR></TABLE>\n>;\n";
 		p_OutputFile << "    labelloc=\"t\";\n";
 		p_OutputFile << "    fontsize=22;\n\n";
 
@@ -232,10 +240,10 @@ namespace core {
 			p_OutputFile << "    state_" << p_Fsm.toIntegral(state.Id) << " [label=<\n";
 			p_OutputFile << "<TABLE BORDER=\"1\" CELLBORDER=\"1\" CELLSPACING=\"0\" CELLPADDING=\"4\" BGCOLOR=\"#EAF2F8\">\n";
 			p_OutputFile << "<TR>"
-				<< ((state.Id == m_fsmData.CurrentState) ? "<TD ALIGN=\"CENTER\" VALIGN=\"MIDDLE\" BGCOLOR=\"#2E86C1\"><FONT FACE=\"Segoe UI Symbol\" POINT-SIZE=\"14\"><B>&#8618;</B></FONT></TD>" :
+				<< ((state.Id == p_Fsm.m_CurrentState) ? "<TD ALIGN=\"CENTER\" VALIGN=\"MIDDLE\" BGCOLOR=\"#2E86C1\"><FONT FACE=\"Segoe UI Symbol\" POINT-SIZE=\"14\"><B>&#8618;</B></FONT></TD>" :
 					"<TD ALIGN=\"CENTER\" VALIGN=\"MIDDLE\" BGCOLOR=\"#2E86C1\"></TD>")
 				<< "<TD ALIGN=\"LEFT\" VALIGN=\"MIDDLE\" BGCOLOR=\"#2E86C1\"><FONT COLOR=\"white\"><B>"
-				<< Escape(state.Name) << ((state.Id == m_fsmData.InitialState) ? " (Initial)" : "")
+				<< Escape(state.Name) << ((state.Id == definition.m_InitialState) ? " (Initial)" : "")
 				<< "</B></FONT></TD></TR>";
 
 
@@ -367,7 +375,7 @@ namespace core {
 
 				p_OutputFile << "    state_" << p_Fsm.toIntegral(sourceState.Id)
 					<< " -> " << timerId
-					<< " [style=dashed, color=\"#2874A6\", label=\"" << p_Fsm.TimerStateToString(timer->InternalState) << "\"];\n";
+					<< " [style=dashed, color=\"#2874A6\", label=\"" << p_Fsm.TimerStateToString(p_Fsm.TimerState(*timer)) << "\"];\n";
 
 				for (const auto* transition : timer->Transitions)
 				{
