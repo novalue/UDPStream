@@ -22,7 +22,9 @@ _Use_decl_annotations_
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
 	CustomWindow window(hInstance, lpCmdLine);
 
+	nv::file_log_sink logFile("UDPStream.log");
 	Network network;
+	network.SetLogSink(&logFile);
 	/*
 	ClockDrift clockDrift;
 	

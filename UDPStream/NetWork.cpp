@@ -9,73 +9,46 @@
 
 /////////////////////////////////////////////////////////////////////////////
 
-Network::Network() : m_WorkingNetwork(true) {
-	WSADATA WsaData;
-
-	LogIssue(std::string("Initializing WSAStartup ... %^ %^ %^"), 2, 2, "WSAStartup");
-
-	if (WSAStartup(MAKEWORD(2, 2), &WsaData) != NO_ERROR) {
-		m_WorkingNetwork = false;
-		LogIssue("WSAStartup can't be initialized !");
-		WSACleanup();
-	}
-}
+Network::Network() : m_IsWinsockStarted(false), m_Log("Network") {}
 
 Network::~Network() {
-	WSACleanup();
+	if (m_IsWinsockStarted)
+		WSACleanup();
 }
 
-bool Network::CreateServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, u16 const iPort) {
-	if (m_WorkingNetwork == false) {
-		LogIssue("Network is not working !");
+bool Network::StartWinsock() {
+	if (m_IsWinsockStarted)
+		return true;
+
+	WSADATA WsaData;
+
+	m_Log.Info<"Initializing WSAStartup ... %^ %^ %^">(2, 2, "WSAStartup");
+
+	const int result = WSAStartup(MAKEWORD(2, 2), &WsaData);
+	if (result != NO_ERROR) {
+		m_Log.Issue<"WSAStartup can't be initialized ! (error %^)">(result);
 		return false;
-	}	
+	}
+
+	m_IsWinsockStarted = true;
+	return true;
+}
+
+bool Network::CreateServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, uint16_t const iPort) {
+	if (!StartWinsock())
+		return false;
 
 	return true;
 }
 
-bool Network::JoinServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, std::string const& iHost, u16 const iPort) {
-	if (m_WorkingNetwork == false) {
-		LogIssue("Network is not working !");
+bool Network::JoinServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, std::string const& iHost, uint16_t const iPort) {
+	if (!StartWinsock())
 		return false;
-	}
 
 	return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////
-
-template <typename... VArgs>
-void Network::LogIssue(std::string const& iMessageFormat, VArgs&& ... iArgs) {
-	ClockDrift clockDrift;
-	clockDrift.Monitor();
-	for (size_t i = 0; i < 100000000; i++) {
-		std::string message = std::vformat(iMessageFormat, std::make_format_args(iArgs...));
-	}
-	clockDrift.Compute();
-	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());
-
-	clockDrift.Monitor();
-	for (size_t i = 0; i < 100000000; i++) {
-		nv::string message = nv::string::Format(iMessageFormat, iArgs...);
-	}
-	clockDrift.Compute();
-	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());
-
-	clockDrift.Monitor();
-	for (size_t i = 0; i < 100000000; i++) {
-		std::string message = std::vformat(iMessageFormat, std::make_format_args(iArgs...));
-	}
-	clockDrift.Compute();
-	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());
-
-	clockDrift.Monitor();
-	for (size_t i = 0; i < 100000000; i++) {
-		nv::string message = nv::string::Format(iMessageFormat, iArgs...);
-	}
-	clockDrift.Compute();
-	OutputDebugString(std::format("Elapsed Time: {} seconds, Reference Time: {} seconds\n", clockDrift.GetSteadyClockElapsedTime(), clockDrift.GetReferenceClockElapsedTime()).c_str());
-}
 
 
 /*

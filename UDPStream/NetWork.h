@@ -3,9 +3,8 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 
-#include "Tools/nv_types.h"
-
 #include "Tools/type_string.h"
+#include "Tools/type_log.h"
 
 #include "Tools/Core/fsm.h"
 
@@ -41,13 +40,13 @@ struct socket_info {
 	HWND HWindow_UDPv6;
 
 	// Message code to be identified in HWND
-	u32 WMSocket_TCPv4 = 0;
-	u32 WMSocket_UDPv4 = 0;
+	uint32_t WMSocket_TCPv4 = 0;
+	uint32_t WMSocket_UDPv4 = 0;
 
-	u32 WMSocket_TCPv6 = 0;
-	u32 WMSocket_UDPv6 = 0;
+	uint32_t WMSocket_TCPv6 = 0;
+	uint32_t WMSocket_UDPv6 = 0;
 
-	socket_info(HWND _HWS, u32 _WMS_TCPv4, u32 _WMS_UDPv4, u32 _WMS_TCPv6, u32 _WMS_UDPv6) {
+	socket_info(HWND _HWS, uint32_t _WMS_TCPv4, uint32_t _WMS_UDPv4, uint32_t _WMS_TCPv6, uint32_t _WMS_UDPv6) {
 		HWindow_TCPv4 = _HWS;
 		HWindow_UDPv4 = _HWS;
 		HWindow_TCPv6 = _HWS;
@@ -102,7 +101,7 @@ class Network {
 		IPModelEnum Protocol;
 		IPVersionEnum Version;
 		// Network port (2 bytes)
-		u16 Port;
+		uint16_t Port;
 
 		// Network addresses (16 bytes for IPv4 + 28 bytes for IPv6)
 		SOCKADDR_IN SrvAddr;
@@ -116,21 +115,21 @@ class Network {
 		nv::string Data;
 	};
 
-	enum class STATES_E : u8 {
+	enum class STATES_E : uint8_t {
 		INIT = 0,
 		LISTENING = 1,
 		CONNECTED = 2,
 		DISCONNECTED = 3,
 	};
 
-	enum class EVENTS_E : u8 {
+	enum class EVENTS_E : uint8_t {
 		CONNECT = 0,
 		DISCONNECT = 1,
 		RECEIVE = 2,
 		SEND = 3,
 	};
 
-	enum class TIMERS_E : u8 {
+	enum class TIMERS_E : uint8_t {
 		TIMER_NONE = 0,
 		TIMER_CONNECT = 1,
 		TIMER_DISCONNECT = 2,
@@ -138,7 +137,7 @@ class Network {
 		TIMER_SEND = 4,
 	};
 
-	enum class TRANSITIONS_E : u8 {
+	enum class TRANSITIONS_E : uint8_t {
 		TRANSITION_NONE = 0,
 		TRANSITION_CONNECT = 1,
 		TRANSITION_DISCONNECT = 2,
@@ -146,7 +145,7 @@ class Network {
 		TRANSITION_SEND = 4,
 	};
 
-	enum class GUARDS_E : u8 {
+	enum class GUARDS_E : uint8_t {
 		GUARD_NONE = 0,
 		GUARD_CONNECT = 1,
 		GUARD_DISCONNECT = 2,
@@ -154,7 +153,7 @@ class Network {
 		GUARD_SEND = 4,
 	};
 
-	enum class ACTIONS_E : u8 {
+	enum class ACTIONS_E : uint8_t {
 		ACTION_NONE = 0,
 		ACTION_LISTEN = 1,
 		ACTION_CONNECT = 2,
@@ -164,17 +163,23 @@ class Network {
 	};
 
 	//core::fsm<network_context, event_info, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E> m_FSM;
-	bool m_WorkingNetwork;
-protected:
+	bool m_IsWinsockStarted;
 
-	template <typename... VArgs>
-	void LogIssue(std::string const& iMessageFormat, VArgs&& ... iArgs);
+	// Starts Winsock on first use rather than in the constructor, so its messages reach the sink set by SetLogSink.
+	bool StartWinsock();
+protected:
+	nv::logger m_Log;
 
 public:
 	Network();
 	~Network();
 
-	bool CreateServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, u16 const iPort);
+	// iLogSink receives the network messages and must outlive the network or be replaced first.
+	// Without a sink nothing is written; only the status is kept (Log()).
+	void SetLogSink(nv::log_sink* iLogSink) { m_Log.SetSink(iLogSink); }
+	nv::logger const& Log() const { return m_Log; }
 
-	bool JoinServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, std::string const& iHost, u16 const iPort);
+	bool CreateServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, uint16_t const iPort);
+
+	bool JoinServer(IPModelEnum const iProtocol, IPVersionEnum const iVersion, std::string const& iHost, uint16_t const iPort);
 };

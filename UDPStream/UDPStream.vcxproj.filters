@@ -13,6 +13,12 @@
       <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
       <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
     </Filter>
+    <Filter Include="Header Files\Tools">
+      <UniqueIdentifier>{eda3b2c6-12f0-4134-af4a-f6ef3fbd59d5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files\Tools\Core">
+      <UniqueIdentifier>{c3efd403-7237-46fb-a2e9-4d74d438b0d4}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Main.cpp">
@@ -32,35 +38,41 @@
     <ClInclude Include="NetWork.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Tools\nv_types.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="ClockDrift.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Packets\network_packet_header.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="Tools\Core\fsm.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Tools\Core\fsm_graph.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Tools\Core\enum.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Tools\type_string.h">
-      <Filter>Header Files</Filter>
+    <ClInclude Include="Tools\nv_types.h">
+      <Filter>Header Files\Tools</Filter>
     </ClInclude>
     <ClInclude Include="Tools\type_list.h">
-      <Filter>Header Files</Filter>
+      <Filter>Header Files\Tools</Filter>
     </ClInclude>
-    <ClInclude Include="Tools\type_set.h">
-      <Filter>Header Files</Filter>
+    <ClInclude Include="Tools\type_log.h">
+      <Filter>Header Files\Tools</Filter>
     </ClInclude>
     <ClInclude Include="Tools\type_map.h">
-      <Filter>Header Files</Filter>
+      <Filter>Header Files\Tools</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\type_mutex.h">
+      <Filter>Header Files\Tools</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\type_set.h">
+      <Filter>Header Files\Tools</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\type_string.h">
+      <Filter>Header Files\Tools</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\Core\enum.h">
+      <Filter>Header Files\Tools\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\Core\fsm.h">
+      <Filter>Header Files\Tools\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Tools\Core\fsm_graph.h">
+      <Filter>Header Files\Tools\Core</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>
