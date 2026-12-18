@@ -1,0 +1,860 @@
+#include "network_server.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "Tools/type_mutex.h"
+
+namespace net {
+namespace detail {
+
+static constexpr uint64_t MsToUs(uint64_t milliseconds) noexcept { return milliseconds * 1000; }
+
+// Period rotation and the TCP handshake timeouts are checked this often.
+static constexpr uint64_t HousekeepingIntervalUs = 250'000;
+
+struct server_state;
+
+// The keys of one period: the cookie key and the X25519 pair of the CHALLENGEs, with the identity's signature.
+struct key_period {
+	uint64_t StartUs = 0;
+	bool IsValid = false;
+	crypto::secret_key CookieKey;
+	crypto::key_exchange_pair Exchange;
+	crypto::signature Signature{};
+};
+
+static key_period MakePeriod(uint64_t startUs, const crypto::identity_key& identity) {
+	key_period period;
+	period.StartUs = startUs;
+	period.IsValid = true;
+	crypto::RandomBytes(period.CookieKey.Bytes);
+	period.Exchange = crypto::key_exchange_pair::Generate();
+	uint8_t serverKey[PublicKeySize];
+	std::memcpy(serverKey, period.Exchange.Public.data(), PublicKeySize);
+	const period_key_message signedMessage = PeriodKeyMessage(serverKey);
+	period.Signature = identity.Sign(signedMessage);
+	return period;
+}
+
+// Binds a CHALLENGE to the address it was sent to and to its time.
+static uint64_t CookieOf(const key_period& period, const endpoint& to, uint64_t cookieTime) noexcept {
+	const std::array<uint8_t, endpoint::PackedSize> packed = to.Pack();
+	return crypto::KeyedHash64(period.CookieKey, packed, BytesOf(cookieTime));
+}
+
+// What a worker needs to finish an AUTH.
+struct handshake_job {
+	// The whole AUTH datagram; its credentials are decrypted in place.
+	message Datagram;
+	crypto::public_key ClientKey{};
+	crypto::public_key ServerPublic{};
+	crypto::secret_key ServerSecret;
+	// The client's largest messages, from its AUTH.
+	uint32_t MaxMessageSize = 0;
+	uint32_t MaxReliableMessageSize = 0;
+};
+
+enum class entry_event_type : uint8_t { CONNECTED, MESSAGE, CLOSED };
+
+struct entry_event {
+	entry_event_type Type = entry_event_type::MESSAGE;
+	close_reason Reason = close_reason::NONE;
+	message Data;
+};
+
+// One client: its session, and the handler calls waiting for it. The I/O thread feeds and ticks the session, other threads
+// send, accept or close through it, all under Lock; the worker running the entry makes the session and calls the handler,
+// outside Lock, so the handler may call the server back.
+struct session_entry final : work_item, server_session_host, std::enable_shared_from_this<session_entry> {
+	session_entry(server_state& server, uint32_t clientId, transport_type transport, const endpoint& address,
+		std::shared_ptr<tcp_connection> connection, uint64_t cookieHash, const crypto::public_key& clientKey,
+		std::unique_ptr<handshake_job> handshake) noexcept
+		: Server(server), ClientId(clientId), Transport(transport), Address(address), Connection(std::move(connection)),
+		  CookieHash(cookieHash), ClientKey(clientKey), Handshake(std::move(handshake)) {}
+
+	server_state& Server;
+	const uint32_t ClientId;
+	const transport_type Transport;
+	// Where the AUTH came from.
+	const endpoint Address;
+	// TCP only.
+	const std::shared_ptr<tcp_connection> Connection;
+	// Find the entry of a repeated AUTH.
+	const uint64_t CookieHash;
+	const crypto::public_key ClientKey;
+
+	nv::mutex Lock;
+	// Under Lock. Made by the worker once the handshake opened.
+	std::optional<server_session> Session;
+	std::vector<entry_event> Events;
+	// Scheduled and not yet found idle by Run: counted in server_state::BusyEntries.
+	bool IsWakePending = false;
+	// The session is over (or never started): the I/O thread removes the entry.
+	bool IsClosed = false;
+	// Closed before the worker made the session: the handshake is dropped.
+	bool IsAbandoned = false;
+
+	// Worker only (the entry runs on one thread at a time).
+	std::unique_ptr<handshake_job> Handshake;
+	std::vector<entry_event> Dispatching;
+
+	// Under Lock: the entry runs soon, if it is not about to already.
+	void Wake();
+	// Under Lock: ends the session (or drops the handshake), whatever its state.
+	void Close(close_reason reason, uint64_t nowUs);
+
+protected:
+	bool Run() override;
+
+private:
+	void RunHandshake();
+	void Push(entry_event_type type, close_reason reason, message* data);
+
+	// server_session_host: called by the session, so under Lock.
+	void SendDatagram(server_session& session, const endpoint& to, std::span<const uint8_t> datagram) override;
+	void DeliverMessage(server_session& session, message& received) override;
+	uint32_t NextSignature() override;
+	void OnSessionConnected(server_session& session) override;
+	void OnSessionMigrated(server_session& session, const endpoint& previous) override;
+	void OnSessionClosed(server_session& session, close_reason reason) override;
+};
+
+struct server_state final : io_handler {
+	server_state(server& owner, server_handler& handler, const crypto::identity_key& identity, const server_config& config)
+		: Owner(owner), Handler(handler), Identity(identity), Config(config),
+		  SlotBits(static_cast<uint32_t>(std::bit_width(config.MaxSessions > 0 ? config.MaxSessions - 1 : 0u))),
+		  SlotMask(static_cast<uint32_t>((uint64_t(1) << SlotBits) - 1)),
+		  GenerationLimit(uint64_t(1) << (32 - SlotBits)),
+		  Pool(config.PoolMemoryLimit, (std::max)(config.Session.MaxMessageSize, MaxDatagramSize)),
+		  Definition(server_session::MakeDefinition(Config.Session)) {}
+
+	struct slot {
+		// Guards Entry against the threads other than the I/O thread, which alone changes it.
+		nv::mutex Lock;
+		std::shared_ptr<session_entry> Entry;
+		// I/O thread only.
+		uint32_t Generation = 1;
+	};
+
+	struct connection_record {
+		std::shared_ptr<tcp_connection> Connection;
+		uint64_t OpenedUs = 0;
+	};
+
+	server& Owner;
+	server_handler& Handler;
+	const crypto::identity_key Identity;
+	const server_config Config;
+	// ClientId = generation << SlotBits | slot index.
+	const uint32_t SlotBits;
+	const uint32_t SlotMask;
+	const uint64_t GenerationLimit;
+
+	message_pool Pool;
+	// Declared before what holds sessions: they use it until destroyed.
+	const std::unique_ptr<session_definition> Definition;
+
+	std::unique_ptr<slot[]> Slots;
+	// The rest of this block belongs to the I/O thread.
+	std::vector<uint32_t> FreeSlots;
+	std::vector<std::shared_ptr<session_entry>> Active;
+	// CookieHash of each entry's AUTH -> its ClientId: a repeated AUTH finds its session.
+	std::unordered_map<uint64_t, uint32_t> Handshakes;
+	std::unordered_map<tcp_connection*, connection_record> Connections;
+	key_period CurrentPeriod;
+	key_period PreviousPeriod;
+	uint64_t NextTickUs = 0;
+	uint64_t NextHousekeepingUs = 0;
+
+	std::optional<io_loop> Loop;
+	udp_socket* Udp = nullptr;
+	tcp_listener* Listener = nullptr;
+	std::optional<work_scheduler> Scheduler;
+	std::thread IoThread;
+	int Error = 0;
+
+	std::atomic<uint32_t> SessionCount{ 0 };
+	std::atomic<uint32_t> ConnectionCount{ 0 };
+	std::atomic<uint64_t> MessagesDropped{ 0 };
+	std::atomic<uint64_t> HandshakesFailed{ 0 };
+	// Entries scheduled or running with work left: Stop waits for none before stopping the workers.
+	std::atomic<uint32_t> BusyEntries{ 0 };
+
+	bool IsStarted = false;
+	std::atomic<bool> IsRunning{ false };
+	// HELLO and AUTH are refused, new TCP connections closed.
+	std::atomic<bool> IsStopping{ false };
+	std::atomic<bool> IsIoStopping{ false };
+
+	// --- lifecycle ---
+
+	bool Start();
+	void Stop();
+	void AbortStart();
+
+	// --- any thread ---
+
+	std::shared_ptr<session_entry> FindShared(uint32_t clientId) {
+		if (!Slots) return nullptr;
+		const uint32_t slotIndex = clientId & SlotMask;
+		if (slotIndex >= Config.MaxSessions) return nullptr;
+		slot& found = Slots[slotIndex];
+		std::scoped_lock lock(found.Lock);
+		return found.Entry && found.Entry->ClientId == clientId ? found.Entry : nullptr;
+	}
+
+	// --- I/O thread ---
+
+	session_entry* FindOnIo(uint32_t clientId) const noexcept {
+		const uint32_t slotIndex = clientId & SlotMask;
+		if (slotIndex >= Config.MaxSessions) return nullptr;
+		session_entry* entry = Slots[slotIndex].Entry.get();
+		return entry && entry->ClientId == clientId ? entry : nullptr;
+	}
+
+	const key_period* PeriodOf(uint64_t cookieTime) const noexcept {
+		if (CurrentPeriod.IsValid && cookieTime >= CurrentPeriod.StartUs) return &CurrentPeriod;
+		if (PreviousPeriod.IsValid && cookieTime >= PreviousPeriod.StartUs) return &PreviousPeriod;
+		return nullptr;
+	}
+
+	uint32_t RunIo(uint32_t maxWaitMs);
+	void Tick(uint64_t nowUs);
+	void Housekeeping(uint64_t nowUs);
+	void RemoveActive(size_t index);
+	// The TCP peer broke the protocol: its session closes with PROTOCOL_ERROR (the connection after the DISCONNECT).
+	void FailConnection(tcp_connection& connection);
+
+	void Receive(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection);
+	void ReceiveHello(transport_type transport, const endpoint& from, std::span<const uint8_t> payload, tcp_connection* connection);
+	void ReceiveAuth(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection);
+	void ReceiveSession(transport_type transport, const endpoint& from, const packet_header& header, message& datagram,
+		tcp_connection* connection);
+
+	// An unsealed answer of the handshake (or UNKNOWN_SESSION).
+	void Reply(transport_type transport, const endpoint& to, tcp_connection* connection, const packet_header& header,
+		std::span<const uint8_t> payload);
+	void ReplyReject(transport_type transport, const endpoint& to, tcp_connection* connection, close_reason reason);
+
+	void OnDatagram(udp_socket& socket, const endpoint& from, message& datagram) override;
+	void OnConnected(const std::shared_ptr<tcp_connection>& connection, tcp_listener* listener) override;
+	void OnPacket(tcp_connection& connection, message& packet) override;
+	void OnDisconnected(tcp_connection& connection, disconnect_reason reason) override;
+};
+
+// ====================================================================================================================
+// session_entry
+
+void session_entry::Wake() {
+	if (IsWakePending) return;
+	IsWakePending = true;
+	Server.BusyEntries.fetch_add(1, std::memory_order_relaxed);
+	Server.Scheduler->Schedule(shared_from_this());
+}
+
+void session_entry::Close(close_reason reason, uint64_t nowUs) {
+	if (Session) {
+		if (Session->State() != session_state::CLOSED) Session->Close(reason, nowUs);
+		return;
+	}
+	IsAbandoned = true;
+	IsClosed = true;
+}
+
+void session_entry::Push(entry_event_type type, close_reason reason, message* data) {
+	entry_event& event = Events.emplace_back();
+	event.Type = type;
+	event.Reason = reason;
+	if (data) event.Data = std::move(*data);
+	Wake();
+}
+
+bool session_entry::Run() {
+	if (Handshake) RunHandshake();
+
+	{
+		std::scoped_lock lock(Lock);
+		Dispatching.swap(Events);
+	}
+	for (entry_event& event : Dispatching) {
+		switch (event.Type) {
+			case entry_event_type::CONNECTED: Server.Handler.OnConnected(Server.Owner, ClientId); break;
+			case entry_event_type::MESSAGE: Server.Handler.OnMessage(Server.Owner, ClientId, event.Data); break;
+			case entry_event_type::CLOSED: Server.Handler.OnDisconnected(Server.Owner, ClientId, event.Reason); break;
+		}
+	}
+	Dispatching.clear();
+
+	std::scoped_lock lock(Lock);
+	// More came during the calls: run again, after the entries already waiting.
+	if (!Events.empty()) return true;
+	IsWakePending = false;
+	Server.BusyEntries.fetch_sub(1, std::memory_order_release);
+	return false;
+}
+
+void session_entry::RunHandshake() {
+	const std::unique_ptr<handshake_job> job = std::move(Handshake);
+
+	crypto::secret_key shared;
+	crypto::session_keys keys;
+	std::span<uint8_t> credentials;
+	bool isOpened = crypto::KeyExchange(shared, job->ServerSecret, job->ClientKey);
+	if (isOpened) {
+		keys = crypto::DeriveSessionKeys(shared, job->ClientKey, job->ServerPublic);
+		// auth_payload, the credentials, their tag; auth_payload is authenticated with them.
+		const std::span<uint8_t> payload = job->Datagram.Data().subspan(HeaderSize);
+		const size_t credentialsSize = payload.size() - sizeof(auth_payload) - PacketTagSize;
+		credentials = payload.subspan(sizeof(auth_payload), credentialsSize);
+		crypto::mac tag;
+		std::memcpy(tag.data(), payload.data() + sizeof(auth_payload) + credentialsSize, PacketTagSize);
+		const crypto::nonce zeroNonce{};
+		isOpened = crypto::Open(credentials, tag, keys.Auth, zeroNonce, payload.first(sizeof(auth_payload)), credentials);
+	}
+
+	{
+		std::scoped_lock lock(Lock);
+		if (!isOpened) Server.HandshakesFailed.fetch_add(1, std::memory_order_relaxed);
+		if (!isOpened || IsAbandoned) {
+			IsClosed = true;
+			return;
+		}
+		// Both sides receive what the other may send.
+		session_config config = Server.Config.Session;
+		config.MaxMessageSize = (std::min)(config.MaxMessageSize, job->MaxMessageSize);
+		config.MaxReliableMessageSize = (std::min)(config.MaxReliableMessageSize, job->MaxReliableMessageSize);
+		Session.emplace(*Server.Definition, config, Server.Pool, *this, Transport, ClientId, NextSignature(), keys, Address, NowUs());
+		if (!Session->Start()) {
+			Session.reset();
+			IsClosed = true;
+			return;
+		}
+	}
+
+	// Outside Lock: the handler may Accept or Reject right away.
+	const auth_request request{ Address, Transport, credentials };
+	Server.Handler.OnAuthenticate(Server.Owner, ClientId, request);
+}
+
+void session_entry::SendDatagram(server_session&, const endpoint& to, std::span<const uint8_t> datagram) {
+	if (Transport == transport_type::UDP) Server.Udp->SendTo(to, datagram);
+	else Connection->Send(datagram);
+}
+
+void session_entry::DeliverMessage(server_session&, message& received) {
+	// The application fell behind: unreliable messages give way, COMMANDs never.
+	if (Events.size() >= Server.Config.Session.QueueSize && received.Info.Type != data_type::COMMAND) {
+		Server.MessagesDropped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	Push(entry_event_type::MESSAGE, close_reason::NONE, &received);
+}
+
+uint32_t session_entry::NextSignature() {
+	uint32_t signature;
+	do signature = crypto::Random<uint32_t>(); while (signature == 0);
+	return signature;
+}
+
+void session_entry::OnSessionConnected(server_session&) {
+	Push(entry_event_type::CONNECTED, close_reason::NONE, nullptr);
+}
+
+void session_entry::OnSessionMigrated(server_session&, const endpoint&) {}
+
+void session_entry::OnSessionClosed(server_session&, close_reason reason) {
+	IsClosed = true;
+	Push(entry_event_type::CLOSED, reason, nullptr);
+}
+
+// ====================================================================================================================
+// server_state: lifecycle
+
+bool server_state::Start() {
+	if (IsStarted) return false;
+	IsStarted = true;
+	if (!Config.IsValid()) return false;
+
+	Scheduler.emplace(Config.Workers);
+	Loop.emplace(*this, Pool, Config.Io);
+	if (!Scheduler->IsValid() || !Loop->IsValid()) {
+		AbortStart();
+		return false;
+	}
+	if (Config.UdpAddress.IsValid()) {
+		Udp = Loop->OpenUdp(Config.UdpAddress);
+		if (!Udp) {
+			Error = Loop->LastError();
+			AbortStart();
+			return false;
+		}
+	}
+	if (Config.TcpAddress.IsValid()) {
+		Listener = Loop->Listen(Config.TcpAddress);
+		if (!Listener) {
+			Error = Loop->LastError();
+			AbortStart();
+			return false;
+		}
+	}
+
+	Slots = std::make_unique<slot[]>(Config.MaxSessions);
+	FreeSlots.reserve(Config.MaxSessions);
+	// Popped from the back: slot 0 first.
+	for (uint32_t slotIndex = Config.MaxSessions; slotIndex-- > 0;) FreeSlots.push_back(slotIndex);
+	Active.reserve(Config.MaxSessions);
+
+	const uint64_t nowUs = NowUs();
+	CurrentPeriod = MakePeriod(nowUs, Identity);
+	NextTickUs = nowUs + MsToUs(Config.TickIntervalMs);
+	NextHousekeepingUs = nowUs + HousekeepingIntervalUs;
+
+	IsRunning.store(true, std::memory_order_release);
+	if (Config.IoThread) {
+		try {
+			IoThread = std::thread([this] {
+				while (!IsIoStopping.load(std::memory_order_acquire)) RunIo(Config.TickIntervalMs);
+			});
+		}
+		catch (...) {
+			IsRunning.store(false, std::memory_order_release);
+			AbortStart();
+			return false;
+		}
+	}
+	return true;
+}
+
+void server_state::AbortStart() {
+	Udp = nullptr;
+	Listener = nullptr;
+	Loop.reset();
+	if (Scheduler) Scheduler->Stop();
+}
+
+void server_state::Stop() {
+	if (!IsRunning.exchange(false, std::memory_order_acq_rel)) return;
+	IsStopping.store(true, std::memory_order_release);
+	if (IoThread.joinable()) {
+		IsIoStopping.store(true, std::memory_order_release);
+		Loop->Wake();
+		IoThread.join();
+	}
+
+	// This thread is the I/O thread from here on. Every client is told (REJECT or DISCONNECT), then forgotten.
+	const uint64_t nowUs = NowUs();
+	for (const std::shared_ptr<session_entry>& entry : Active) {
+		std::scoped_lock lock(entry->Lock);
+		entry->Close(close_reason::SERVER_STOPPING, nowUs);
+	}
+	while (!Active.empty()) RemoveActive(Active.size() - 1);
+
+	// TCP: what is queued (the DISCONNECTs) leaves before the connections close.
+	std::vector<std::shared_ptr<tcp_connection>> connections;
+	for (const auto& [pointer, record] : Connections) connections.push_back(record.Connection);
+	for (const std::shared_ptr<tcp_connection>& connection : connections) connection->Close(true);
+	const uint64_t lingerEndUs = NowUs() + MsToUs(Config.Io.LingerMs);
+	while (!Connections.empty() && NowUs() < lingerEndUs) Loop->RunOnce(10);
+
+	// The last handler calls (OnDisconnected), on the workers and this thread, then the workers stop.
+	while (BusyEntries.load(std::memory_order_acquire) > 0) {
+		if (Scheduler->RunWork(64, 1) == 0) std::this_thread::yield();
+	}
+	Scheduler->Stop();
+}
+
+// ====================================================================================================================
+// server_state: I/O thread
+
+uint32_t server_state::RunIo(uint32_t maxWaitMs) {
+	uint64_t nowUs = NowUs();
+	if (nowUs >= NextTickUs) Tick(nowUs);
+	const uint64_t untilTickMs = (NextTickUs - nowUs + 999) / 1000;
+	const uint32_t events = Loop->RunOnce(static_cast<uint32_t>((std::min)(static_cast<uint64_t>(maxWaitMs), untilTickMs)));
+	nowUs = NowUs();
+	if (nowUs >= NextTickUs) Tick(nowUs);
+	return events;
+}
+
+void server_state::Tick(uint64_t nowUs) {
+	NextTickUs = nowUs + MsToUs(Config.TickIntervalMs);
+	for (size_t index = 0; index < Active.size();) {
+		session_entry& entry = *Active[index];
+		bool isClosed;
+		{
+			std::scoped_lock lock(entry.Lock);
+			if (entry.Session && !entry.IsClosed) entry.Session->Tick(nowUs);
+			isClosed = entry.IsClosed;
+		}
+		if (isClosed) RemoveActive(index);
+		else ++index;
+	}
+	if (nowUs >= NextHousekeepingUs) Housekeeping(nowUs);
+}
+
+void server_state::Housekeeping(uint64_t nowUs) {
+	NextHousekeepingUs = nowUs + HousekeepingIntervalUs;
+	if (nowUs - CurrentPeriod.StartUs >= MsToUs(Config.KeyPeriodMs)) {
+		PreviousPeriod = CurrentPeriod;
+		CurrentPeriod = MakePeriod(nowUs, Identity);
+	}
+
+	std::vector<tcp_connection*> expired;
+	for (const auto& [pointer, record] : Connections) {
+		if (pointer->Tag == 0 && nowUs - record.OpenedUs >= MsToUs(Config.TcpHandshakeTimeoutMs)) expired.push_back(pointer);
+	}
+	for (tcp_connection* connection : expired) connection->Close(false);
+}
+
+// Swaps the entry with the last one: the caller does not advance its index.
+void server_state::RemoveActive(size_t index) {
+	const std::shared_ptr<session_entry> entry = std::move(Active[index]);
+	if (index + 1 != Active.size()) Active[index] = std::move(Active.back());
+	Active.pop_back();
+
+	const uint32_t slotIndex = entry->ClientId & SlotMask;
+	slot& freed = Slots[slotIndex];
+	{
+		std::scoped_lock lock(freed.Lock);
+		freed.Entry.reset();
+	}
+	// A new ClientId for the next session of the slot; never 0.
+	const uint64_t nextGeneration = uint64_t(freed.Generation) + 1;
+	freed.Generation = nextGeneration < GenerationLimit ? static_cast<uint32_t>(nextGeneration) : 1;
+	FreeSlots.push_back(slotIndex);
+
+	const auto handshake = Handshakes.find(entry->CookieHash);
+	if (handshake != Handshakes.end() && handshake->second == entry->ClientId) Handshakes.erase(handshake);
+	// After the REJECT or DISCONNECT queued on it.
+	if (entry->Connection) entry->Connection->Close(true);
+	SessionCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void server_state::FailConnection(tcp_connection& connection) {
+	session_entry* entry = connection.Tag != 0 ? FindOnIo(static_cast<uint32_t>(connection.Tag)) : nullptr;
+	if (!entry || entry->Connection.get() != &connection) {
+		connection.Close(false);
+		return;
+	}
+	// The next Tick removes the entry and closes the connection, once the DISCONNECT is queued.
+	std::scoped_lock lock(entry->Lock);
+	entry->Close(close_reason::PROTOCOL_ERROR, NowUs());
+}
+
+void server_state::Reply(transport_type transport, const endpoint& to, tcp_connection* connection, const packet_header& header,
+	std::span<const uint8_t> payload) {
+	std::array<uint8_t, MaxDatagramSize> bytes;
+	const uint32_t size = WriteDatagram(bytes, header, payload);
+	if (size == 0) return;
+	if (transport == transport_type::UDP) Udp->SendTo(to, { bytes.data(), size });
+	else connection->Send({ bytes.data(), size });
+}
+
+void server_state::ReplyReject(transport_type transport, const endpoint& to, tcp_connection* connection, close_reason reason) {
+	packet_header header;
+	header.DataType = data_type::AUTH;
+	header.Timestamp = NowUs();
+	reject_payload reject;
+	reject.Reason = reason;
+	Reply(transport, to, connection, header, BytesOf(reject));
+}
+
+void server_state::OnDatagram(udp_socket&, const endpoint& from, message& datagram) {
+	Receive(transport_type::UDP, from, datagram, nullptr);
+}
+
+void server_state::OnPacket(tcp_connection& connection, message& packet) {
+	Receive(transport_type::TCP, connection.Remote(), packet, &connection);
+}
+
+void server_state::OnConnected(const std::shared_ptr<tcp_connection>& connection, tcp_listener*) {
+	if (IsStopping.load(std::memory_order_acquire)) {
+		connection->Close(false);
+		return;
+	}
+	Connections[connection.get()] = { connection, NowUs() };
+	ConnectionCount.store(static_cast<uint32_t>(Connections.size()), std::memory_order_relaxed);
+}
+
+void server_state::OnDisconnected(tcp_connection& connection, disconnect_reason reason) {
+	if (connection.Tag != 0) {
+		session_entry* entry = FindOnIo(static_cast<uint32_t>(connection.Tag));
+		if (entry && entry->Connection.get() == &connection) {
+			// A TCP session is its connection.
+			close_reason closeReason = close_reason::LEAVING;
+			if (reason == disconnect_reason::MALFORMED) closeReason = close_reason::PROTOCOL_ERROR;
+			// The client does not read what it is sent.
+			else if (reason == disconnect_reason::QUEUE_FULL) closeReason = close_reason::RELIABLE_TIMEOUT;
+			std::scoped_lock lock(entry->Lock);
+			entry->Close(closeReason, NowUs());
+		}
+	}
+	Connections.erase(&connection);
+	ConnectionCount.store(static_cast<uint32_t>(Connections.size()), std::memory_order_relaxed);
+}
+
+void server_state::Receive(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection) {
+	packet_header header;
+	const header_status status = ReadHeader(datagram.Data(), header);
+	if (status == header_status::VERSION_MISMATCH) {
+		if (connection && connection->Tag != 0) {
+			FailConnection(*connection);
+			return;
+		}
+		// Maybe a HELLO of another version: answered only when as large as one, so the answer amplifies nothing.
+		if (datagram.Size() == MaxDatagramSize) ReplyReject(transport, from, connection, close_reason::VERSION_MISMATCH);
+		if (connection) connection->Close(true);
+		return;
+	}
+	if (status != header_status::VALID) {
+		if (connection) FailConnection(*connection);
+		return;
+	}
+
+	if (header.ClientId != 0) {
+		ReceiveSession(transport, from, header, datagram, connection);
+		return;
+	}
+	if (header.DataType != data_type::AUTH || header.PacketNumber != 0 || header.FragmentCount != 1 || header.PayloadSize == 0) return;
+	const std::span<const uint8_t> payload = PayloadOf(datagram.Data());
+	switch (static_cast<auth_type>(payload[0])) {
+		case auth_type::HELLO: ReceiveHello(transport, from, payload, connection); break;
+		case auth_type::AUTH: ReceiveAuth(transport, from, datagram, connection); break;
+		default: break;
+	}
+}
+
+void server_state::ReceiveHello(transport_type transport, const endpoint& from, std::span<const uint8_t> payload,
+	tcp_connection* connection) {
+	// Padded to a full datagram, so the CHALLENGE is never larger than what asked for it.
+	if (payload.size() != sizeof(hello_payload)) return;
+	// A TCP connection carries one session.
+	if (connection && connection->Tag != 0) return;
+	if (IsStopping.load(std::memory_order_acquire)) {
+		ReplyReject(transport, from, connection, close_reason::SERVER_STOPPING);
+		return;
+	}
+	if (FreeSlots.empty()) {
+		ReplyReject(transport, from, connection, close_reason::SERVER_FULL);
+		return;
+	}
+
+	packet_header header;
+	header.DataType = data_type::AUTH;
+	header.Timestamp = NowUs();
+	challenge_payload challenge;
+	challenge.CookieTime = header.Timestamp;
+	challenge.CookieHash = CookieOf(CurrentPeriod, from, challenge.CookieTime);
+	std::memcpy(challenge.ServerKey, CurrentPeriod.Exchange.Public.data(), PublicKeySize);
+	std::memcpy(challenge.ServerKeySignature, CurrentPeriod.Signature.data(), KeySignatureSize);
+	Reply(transport, from, connection, header, BytesOf(challenge));
+}
+
+void server_state::ReceiveAuth(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection) {
+	const std::span<const uint8_t> payload = PayloadOf(datagram.Data());
+	auth_payload auth;
+	if (!ReadPayload(payload, auth) || payload.size() < sizeof(auth_payload) + PacketTagSize) return;
+	const uint32_t maxMessageSize = auth.MaxMessageSize;
+	const uint32_t maxReliableMessageSize = auth.MaxReliableMessageSize;
+	if (maxMessageSize == 0 || maxReliableMessageSize == 0 || maxReliableMessageSize > maxMessageSize) return;
+	const uint64_t nowUs = NowUs();
+	crypto::public_key clientKey;
+	std::memcpy(clientKey.data(), auth.ClientKey, PublicKeySize);
+
+	// The same AUTH again: its PENDING or ACCEPT answer was lost. The session answers it, sealed, so a copy replayed by
+	// someone else gets them nothing. Looked up before the cookie, which may have expired meanwhile.
+	const auto repeated = Handshakes.find(auth.CookieHash);
+	if (repeated != Handshakes.end()) {
+		session_entry* entry = FindOnIo(repeated->second);
+		const bool isSameAuth = entry && entry->Address == from && entry->Transport == transport && entry->ClientKey == clientKey
+			&& entry->Connection.get() == connection;
+		if (isSameAuth) {
+			std::scoped_lock lock(entry->Lock);
+			if (entry->Session && entry->Session->State() != session_state::CLOSED) entry->Session->RepeatAuth(nowUs);
+		}
+		return;
+	}
+
+	if (IsStopping.load(std::memory_order_acquire) || (connection && connection->Tag != 0)) return;
+	// The cookie proves the client received the CHALLENGE at this address, recently.
+	const key_period* period = PeriodOf(auth.CookieTime);
+	if (!period || auth.CookieTime > nowUs || nowUs - auth.CookieTime > MsToUs(Config.CookieLifetimeMs)) return;
+	if (CookieOf(*period, from, auth.CookieTime) != auth.CookieHash) return;
+	if (FreeSlots.empty()) return;
+
+	std::shared_ptr<tcp_connection> sharedConnection;
+	if (connection) {
+		const auto record = Connections.find(connection);
+		if (record == Connections.end()) return;
+		sharedConnection = record->second.Connection;
+	}
+
+	// The key exchange and the credentials are left to a worker: the I/O thread only checked the cookie.
+	auto job = std::make_unique<handshake_job>();
+	job->Datagram = std::move(datagram);
+	job->ClientKey = clientKey;
+	job->ServerPublic = period->Exchange.Public;
+	job->ServerSecret = period->Exchange.Secret;
+	job->MaxMessageSize = maxMessageSize;
+	job->MaxReliableMessageSize = maxReliableMessageSize;
+
+	const uint32_t slotIndex = FreeSlots.back();
+	FreeSlots.pop_back();
+	slot& taken = Slots[slotIndex];
+	const uint32_t clientId = static_cast<uint32_t>(uint64_t(taken.Generation) << SlotBits | slotIndex);
+	auto entry = std::make_shared<session_entry>(*this, clientId, transport, from, std::move(sharedConnection), auth.CookieHash,
+		clientKey, std::move(job));
+	{
+		std::scoped_lock lock(taken.Lock);
+		taken.Entry = entry;
+	}
+	Active.push_back(entry);
+	Handshakes.emplace(auth.CookieHash, clientId);
+	SessionCount.fetch_add(1, std::memory_order_relaxed);
+	if (connection) connection->Tag = clientId;
+
+	std::scoped_lock lock(entry->Lock);
+	entry->Wake();
+}
+
+void server_state::ReceiveSession(transport_type transport, const endpoint& from, const packet_header& header, message& datagram,
+	tcp_connection* connection) {
+	if (connection && connection->Tag != 0 && connection->Tag != header.ClientId) {
+		FailConnection(*connection);
+		return;
+	}
+	session_entry* entry = FindOnIo(header.ClientId);
+	if (!entry) {
+		// The client starts a new handshake. Only sealed packets are answered: two servers cannot keep answering each other.
+		if (header.PacketNumber != 0) {
+			packet_header reply;
+			reply.DataType = data_type::CONTROL;
+			reply.ClientId = header.ClientId;
+			reply.Signature = header.Signature;
+			reply.Timestamp = NowUs();
+			const control_type unknownSession = control_type::UNKNOWN_SESSION;
+			Reply(transport, from, connection, reply, BytesOf(unknownSession));
+		}
+		if (connection) connection->Close(true);
+		return;
+	}
+	// A session stays on its transport, and a TCP session on its connection.
+	if (entry->Transport != transport || entry->Connection.get() != connection) {
+		if (connection) connection->Close(false);
+		return;
+	}
+
+	std::scoped_lock lock(entry->Lock);
+	// The worker has not made the session yet: the client cannot have its keys either.
+	if (!entry->Session) return;
+	const uint64_t nowUs = NowUs();
+	const receive_status status = entry->Session->Receive(header, datagram, from, nowUs);
+	// Over TCP the stream is the client's alone: a packet not from it means the connection is broken or not the client's.
+	if (connection && !IsFromPeer(status)) entry->Close(close_reason::PROTOCOL_ERROR, nowUs);
+}
+
+} // namespace detail
+
+// ====================================================================================================================
+// server
+
+server::server(server_handler& handler, const crypto::identity_key& identity, const server_config& config)
+	: m_State(std::make_unique<detail::server_state>(*this, handler, identity, config)) {}
+
+server::~server() {
+	Stop();
+}
+
+bool server::Start() {
+	return m_State->Start();
+}
+
+void server::Stop() {
+	m_State->Stop();
+}
+
+bool server::Accept(uint32_t clientId) {
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session || entry->Session->State() != session_state::AUTHENTICATING) return false;
+	entry->Session->Accept(NowUs());
+	return true;
+}
+
+bool server::Reject(uint32_t clientId, close_reason reason) {
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session || entry->Session->State() != session_state::AUTHENTICATING) return false;
+	entry->Session->Reject(reason, NowUs());
+	return true;
+}
+
+bool server::Disconnect(uint32_t clientId, close_reason reason) {
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session || entry->Session->State() == session_state::CLOSED) return false;
+	entry->Session->Close(reason, NowUs());
+	return true;
+}
+
+bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> data) {
+	const bool isSendable = type == data_type::AUDIO || type == data_type::VIDEO || type == data_type::RAW || type == data_type::COMMAND;
+	if (!isSendable) return false;
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session) return false;
+	const session_state state = entry->Session->State();
+	if (state != session_state::CONNECTED && state != session_state::MIGRATING) return false;
+	session_link& link = entry->Session->Link();
+	return type == data_type::COMMAND ? link.SendReliable(data, NowUs()) : link.Send(type, data, NowUs());
+}
+
+uint32_t server::RunIo(uint32_t maxWaitMs) {
+	if (m_State->Config.IoThread || !m_State->IsRunning.load(std::memory_order_acquire)) return 0;
+	return m_State->RunIo(maxWaitMs);
+}
+
+uint32_t server::RunWork(uint32_t maxItems, uint32_t maxWaitMs) {
+	if (!m_State->IsRunning.load(std::memory_order_acquire)) return 0;
+	return m_State->Scheduler->RunWork(maxItems, maxWaitMs);
+}
+
+endpoint server::UdpAddress() const noexcept {
+	return m_State->Udp ? m_State->Udp->Local() : endpoint{};
+}
+
+endpoint server::TcpAddress() const noexcept {
+	return m_State->Listener ? m_State->Listener->Local() : endpoint{};
+}
+
+const crypto::public_key& server::IdentityKey() const noexcept {
+	return m_State->Identity.Public();
+}
+
+server_stats server::Stats() const noexcept {
+	server_stats stats;
+	stats.Sessions = m_State->SessionCount.load(std::memory_order_relaxed);
+	stats.TcpConnections = m_State->ConnectionCount.load(std::memory_order_relaxed);
+	stats.MessagesDropped = m_State->MessagesDropped.load(std::memory_order_relaxed);
+	stats.HandshakesFailed = m_State->HandshakesFailed.load(std::memory_order_relaxed);
+	return stats;
+}
+
+int server::LastError() const noexcept {
+	return m_State->Error;
+}
+
+} // namespace net

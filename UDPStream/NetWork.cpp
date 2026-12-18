@@ -2,7 +2,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "NetWork.h"
-#include "Packets/network_packet_header.h"
 #include "Tools/type_string.h"
 
 #include "ClockDrift.h"

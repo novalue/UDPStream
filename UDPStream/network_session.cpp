@@ -920,6 +920,8 @@ std::unique_ptr<session_definition> server_session::MakeDefinition(const session
 
 	definition->AddAction(action::SEND_PENDING, event::AUTH_REPEATED, state::AUTHENTICATING);
 
+	definition->AddTransition(transition::TO_CLOSED_BY_PEER, event::PEER_DISCONNECTED, state::AUTHENTICATING);
+
 	// CONNECTED and MIGRATING: messages flow in both, and they close the same way.
 	for (const state open : { state::CONNECTED, state::MIGRATING }) {
 		definition->AddEntryAction(action::MIRROR_STATE, open);
@@ -964,7 +966,8 @@ std::unique_ptr<session_definition> server_session::MakeDefinition(const session
 server_session::server_session(const session_definition& definition, const session_config& config, message_pool& pool,
 	server_session_host& host, transport_type transport, uint32_t clientId, uint32_t signature, const crypto::session_keys& keys,
 	const endpoint& address, uint64_t nowUs)
-	: m_Host(host), m_Link(session_role::SERVER, transport, config, pool, *this), m_Address(address), m_Fsm(definition, *this, clientId) {
+	: m_Host(host), m_Config(config), m_Link(session_role::SERVER, transport, m_Config, pool, *this), m_Address(address),
+	  m_Fsm(definition, *this, clientId) {
 	m_Link.Open(clientId, signature, keys, nowUs);
 }
 
@@ -989,6 +992,16 @@ void server_session::RepeatAuth(uint64_t nowUs) {
 }
 
 receive_status server_session::Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs) {
+	// Before the ACCEPT the client has no session to send messages with; it may only tell it left.
+	if (m_State == session_state::AUTHENTICATING) {
+		if (header.DataType != data_type::CONTROL) return receive_status::IGNORED;
+		const uint32_t datagramSize = datagram.Size();
+		const receive_status status = m_Link.Receive(header, datagram, nowUs);
+		if (status == receive_status::DISCONNECTED) {
+			m_Fsm.Invoke(session_event::PEER_DISCONNECTED, { m_Link.PeerCloseReason(), nowUs, from, datagramSize, header.Timestamp });
+		}
+		return status;
+	}
 	if (m_State != session_state::CONNECTED && m_State != session_state::MIGRATING) return receive_status::IGNORED;
 	// The link may deliver the datagram in place, moving it.
 	const uint32_t datagramSize = datagram.Size();
@@ -1045,6 +1058,7 @@ void server_session::SendAccept(uint64_t nowUs) {
 	accept.HeartbeatMs = config.HeartbeatMs;
 	accept.IdleTimeoutMs = config.IdleTimeoutMs;
 	accept.MaxMessageSize = config.MaxMessageSize;
+	accept.MaxReliableMessageSize = config.MaxReliableMessageSize;
 	m_Link.SendAuth(BytesOf(accept), nowUs);
 }
 

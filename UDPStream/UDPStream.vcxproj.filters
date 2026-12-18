@@ -33,6 +33,18 @@
     <ClCompile Include="network_session.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="network_socket.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="network_worker.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="network_client.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="network_server.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="network_crypto.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -59,6 +71,18 @@
     <ClInclude Include="network_session.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="network_socket.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="network_worker.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="network_client.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="network_server.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="network_crypto.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -69,9 +93,6 @@
       <Filter>ThirdParty</Filter>
     </ClInclude>
     <ClInclude Include="ClockDrift.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="Packets\network_packet_header.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Tools\nv_types.h">

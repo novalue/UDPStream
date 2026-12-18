@@ -133,6 +133,10 @@ enum class close_reason : uint8_t {
 	RELIABLE_TIMEOUT = 9,    // a COMMAND stayed unacknowledged too long
 	PROTOCOL_ERROR = 10,
 	VERSION_MISMATCH = 11,
+	// Local only, never sent: what the client saw happen.
+	UNREACHABLE = 12,        // the server did not answer the handshake, or the TCP connection could not be made
+	CONNECTION_LOST = 13,    // the TCP connection dropped without a DISCONNECT
+	SESSION_LOST = 14,       // the server no longer knows the session (UNKNOWN_SESSION)
 };
 
 // First payload byte on the AUTH channel.
@@ -181,13 +185,16 @@ struct hello_payload {
 };
 
 // Followed by the application credentials encrypted with the Auth key of the handshake, then their PacketTagSize tag.
-// The cookie and the client key are authenticated with them.
+// The fields before the credentials are authenticated with them.
 struct auth_payload {
 	auth_type Type = auth_type::AUTH;
 	uint64_t CookieTime = 0;
 	uint64_t CookieHash = 0;
 	// A new X25519 key for each handshake.
 	uint8_t ClientKey[PublicKeySize] = {};
+	// The largest messages the client takes: the session uses the smaller of both sides' limits.
+	uint32_t MaxMessageSize = 0;
+	uint32_t MaxReliableMessageSize = 0;
 };
 
 // The header carries the new ClientId and first Signature; the payload the session settings the client must follow.
@@ -196,6 +203,7 @@ struct accept_payload {
 	uint32_t HeartbeatMs = 0;
 	uint32_t IdleTimeoutMs = 0;
 	uint32_t MaxMessageSize = 0;
+	uint32_t MaxReliableMessageSize = 0;
 };
 
 struct reject_payload {
@@ -228,8 +236,8 @@ struct probe_payload {
 
 static_assert(sizeof(hello_payload) == MaxPayloadSize);
 static_assert(sizeof(hello_payload) >= sizeof(challenge_payload), "HELLO must not be smaller than its answer");
-static_assert(sizeof(heartbeat_payload) == 17 && sizeof(accept_payload) == 13);
-static_assert(sizeof(challenge_payload) == 113 && sizeof(auth_payload) == 49);
+static_assert(sizeof(heartbeat_payload) == 17 && sizeof(accept_payload) == 17);
+static_assert(sizeof(challenge_payload) == 113 && sizeof(auth_payload) == 57);
 
 // Largest credentials an AUTH carries.
 inline constexpr uint32_t MaxCredentialsSize = MaxPayloadSize - sizeof(auth_payload) - PacketTagSize;

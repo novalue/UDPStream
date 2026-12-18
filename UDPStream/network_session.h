@@ -69,13 +69,15 @@ struct session_config {
 	uint32_t HeartbeatMs = 1000;
 	// A session that receives nothing for this long is closed.
 	uint32_t IdleTimeoutMs = 5000;
-	// Client: how long it tries to reach the server (HELLO until CHALLENGE).
+	// Client: how long a handshake attempt waits for an answer (HELLO until CHALLENGE, AUTH until ACCEPT, REJECT or PENDING).
 	uint32_t HandshakeTimeoutMs = 5000;
-	// Server: how long the application may take to accept or reject an authentication.
+	// Server: how long the application may take to accept or reject an authentication. Client: how long it waits for that
+	// decision (plus HandshakeTimeoutMs) after PENDING over UDP, after sending AUTH over TCP.
 	uint32_t AuthTimeoutMs = 10000;
-	// Largest unreliable message, and largest message received at all.
+	// Largest unreliable message, and largest message received at all. A session uses the smaller of the client's and the
+	// server's, both ways.
 	uint32_t MaxMessageSize = 1 << 20;
-	// Largest COMMAND: larger data is sent in chunks by the application.
+	// Largest COMMAND, also the smaller of both sides': larger data is sent in chunks by the application.
 	uint32_t MaxReliableMessageSize = 64 << 10;
 	// A COMMAND unacknowledged for this long closes the session.
 	uint32_t ReliableTimeoutMs = 10000;
@@ -469,7 +471,7 @@ protected:
 };
 
 // AUTHENTICATING  the client's AUTH was valid; the application has AuthTimeoutMs to Accept or Reject. A repeated AUTH
-//                 gets PENDING.
+//                 gets PENDING. Closed by a DISCONNECT: the client left after PENDING.
 // CONNECTED       ACCEPT sent: messages flow. A repeated AUTH gets the ACCEPT again. Closed by Close, a DISCONNECT,
 //                 IdleTimeoutMs without a packet, or a COMMAND unacknowledged for ReliableTimeoutMs.
 // MIGRATING       a packet of the session came from a new address: messages still flow to the old one while PROBEs go to
@@ -483,7 +485,8 @@ public:
 	// The definition of every session of a server with this configuration.
 	static std::unique_ptr<session_definition> MakeDefinition(const session_config& config);
 
-	// address: where the client's AUTH came from, over transport.
+	// address: where the client's AUTH came from, over transport. config: the server's, with the message sizes agreed with
+	// this client; the session keeps a copy.
 	server_session(const session_definition& definition, const session_config& config, message_pool& pool,
 		server_session_host& host, transport_type transport, uint32_t clientId, uint32_t signature, const crypto::session_keys& keys,
 		const endpoint& address, uint64_t nowUs);
@@ -500,7 +503,8 @@ public:
 	// The client sent its AUTH again.
 	void RepeatAuth(uint64_t nowUs);
 
-	// A datagram of this session from any address, taken while CONNECTED or MIGRATING.
+	// A datagram of this session from any address, taken while CONNECTED or MIGRATING; while AUTHENTICATING, only a
+	// DISCONNECT is.
 	receive_status Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs);
 	void Tick(uint64_t nowUs);
 
@@ -528,6 +532,8 @@ private:
 	void ClearCandidate() noexcept;
 
 	server_session_host& m_Host;
+	// Before m_Link, which refers to it.
+	const session_config m_Config;
 	session_link m_Link;
 	close_reason m_CloseReason = close_reason::NONE;
 	session_state m_State = session_state::AUTHENTICATING;
