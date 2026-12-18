@@ -4,14 +4,21 @@
 #include <fstream>
 
 namespace core {
-	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
+	// The default lock of an fsm: for an fsm used by a single thread, which then pays nothing for locking.
+	struct fsm_no_lock
+	{
+		void lock() noexcept {}
+		void unlock() noexcept {}
+	};
+
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T = fsm_no_lock>
 	class fsm;
 
-	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
-	using FsmGraphFct = void(const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E>& p_Fsm, std::ofstream& p_OutputFile);
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
+	using FsmGraphFct = void(const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile);
 
-	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
-	void DefaultFsmGraphGenerator (const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E>& p_Fsm, std::ofstream& p_OutputFile) {
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
+	void DefaultFsmGraphGenerator (const fsm<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile) {
 		auto Escape = [](const std::string& p_Text) -> std::string
 		{
 			std::string result;

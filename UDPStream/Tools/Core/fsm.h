@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <atomic>
+#include <thread>
 #include <set>
 #include <list>
 #include <chrono>
@@ -18,10 +20,13 @@
 
 namespace core {
 
-	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
+	// LOCK_T (default fsm_no_lock) protects an fsm shared by several threads, e.g. nv::mutex or std::mutex: Initialize,
+	// Invoke, CyclicRoutine, GenerateGraph and the counts hold it, actions included, so one thread at a time drives the
+	// fsm. Keep actions short, as other threads wait for them. Configure the fsm (Create*, Add*, Set*) before sharing it.
+	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
 	class fsm {
-		template<typename GRAPH_CONTEXT_S, typename GRAPH_INFO_S, typename GRAPH_STATES_E, typename GRAPH_EVENTS_E, typename GRAPH_TIMERS_E, typename GRAPH_TRANSITIONS_E, typename GRAPH_GUARDS_E, typename GRAPH_ACTIONS_E>
-		friend void DefaultFsmGraphGenerator(const fsm<GRAPH_CONTEXT_S, GRAPH_INFO_S, GRAPH_STATES_E, GRAPH_EVENTS_E, GRAPH_TIMERS_E, GRAPH_TRANSITIONS_E, GRAPH_GUARDS_E, GRAPH_ACTIONS_E>& p_Fsm, std::ofstream& p_OutputFile);
+		template<typename GRAPH_CONTEXT_S, typename GRAPH_INFO_S, typename GRAPH_STATES_E, typename GRAPH_EVENTS_E, typename GRAPH_TIMERS_E, typename GRAPH_TRANSITIONS_E, typename GRAPH_GUARDS_E, typename GRAPH_ACTIONS_E, typename GRAPH_LOCK_T>
+		friend void DefaultFsmGraphGenerator(const fsm<GRAPH_CONTEXT_S, GRAPH_INFO_S, GRAPH_STATES_E, GRAPH_EVENTS_E, GRAPH_TIMERS_E, GRAPH_TRANSITIONS_E, GRAPH_GUARDS_E, GRAPH_ACTIONS_E, GRAPH_LOCK_T>& p_Fsm, std::ofstream& p_OutputFile);
 	public:
 		ENUM_DEFINE_V(
 			GUARD_STATE_E,
@@ -42,18 +47,20 @@ namespace core {
 		typedef std::function<GUARD_STATE_E(const CONTEXT_S& p_Context, const INFO_S& p_Info, const STATES_E& p_State, const GUARDS_E& p_Guard)> GuardFct;
 
 		fsm(const std::string& p_fsmName, const STATES_E p_InitialState, CONTEXT_S& p_Context)
-			: m_fsmData{ p_fsmName, p_InitialState, p_InitialState, p_Context, true, false }
+			: m_fsmData{ p_fsmName, p_InitialState, p_InitialState, p_Context, true }
 		{
-			m_GraphGeneratorFct = &DefaultFsmGraphGenerator<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E>;
+			m_GraphGeneratorFct = &DefaultFsmGraphGenerator<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>;
 		}
 
 		// ================================================================================================================================
 
 		size_t GetWarningsCount() {
+			const exclusive_scope exclusive{ *this };
 			return m_fsmData.LogWarnings.size();
 		}
 
 		size_t GetIssuesCount() {
+			const exclusive_scope exclusive{ *this };
 			return m_fsmData.LogIssues.size();
 		}
 
@@ -65,7 +72,7 @@ namespace core {
 			m_GraphOutputPath = p_GraphOutputPath;
 		}
 
-		void SetGraphGenerator(const std::filesystem::path& p_GraphOutputPath, FsmGraphFct<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E>* p_GraphGeneratorFct) {
+		void SetGraphGenerator(const std::filesystem::path& p_GraphOutputPath, FsmGraphFct<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>* p_GraphGeneratorFct) {
 			m_GraphOutputPath = p_GraphOutputPath;
 			m_GraphGeneratorFct = p_GraphGeneratorFct;
 		}
@@ -666,6 +673,12 @@ namespace core {
 		bool Initialize() {
 			static_assert(std::is_default_constructible_v<INFO_S>, "INFO_S must be default-constructible when using fsm::Initialize()");
 
+			if (BeginProcessing("[fsm::Initialize()]") == false)
+			{
+				return false;
+			}
+			const processing_scope processing{ *this };
+
 			Validate();
 
 			if (m_fsmData.IsFunctional == true) {
@@ -676,34 +689,37 @@ namespace core {
 			return m_fsmData.IsFunctional;
 		}
 
-		void Invoke(EVENTS_E p_Event, const INFO_S& p_Info)
+		// Returns false when the event is not handled in the current state: it is then ignored, since events such as a late
+		// network packet can arrive in any state. An event never created with CreateEvent is an issue.
+		bool Invoke(EVENTS_E p_Event, const INFO_S& p_Info)
 		{
+			if (BeginProcessing("[fsm::Invoke(EVENTS_E, INFO_S)]") == false)
+			{
+				return false;
+			}
+			const processing_scope processing{ *this };
+
 			if (m_fsmData.IsFunctional == false)
 			{
-				return;
-			}
-
-			if (m_fsmData.IsRecursivelyInvoked == true)
-			{
-				LogIssue("[fsm::Invoke(EVENTS_E, INFO_S)] Recursive invocation detected for event [" + std::to_string(toIntegral(p_Event)) + "]");
-				return;
+				return false;
 			}
 
 			const auto& state = m_States.find(m_fsmData.CurrentState);
 			if (state == m_States.end())
 			{
 				LogIssue("[fsm::Invoke(EventsE, INFO_S)] Unknown state [" + std::to_string(toIntegral(m_fsmData.CurrentState)) + "]");
-				return;
+				return false;
 			}
 
 			const auto& event = state->second.Events.find(p_Event);
 			if (event == state->second.Events.end())
 			{
-				LogIssue("[fsm::Invoke(EVENTS_E, INFO_S)] Couldn't find the event [" + std::to_string(toIntegral(p_Event)) + "] in state [" + std::to_string(toIntegral(state->second.Id)) + "]");
-				return;
+				if (m_Events.find(p_Event) == m_Events.end())
+				{
+					LogIssue("[fsm::Invoke(EVENTS_E, INFO_S)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+				}
+				return false;
 			}
-
-			m_fsmData.IsRecursivelyInvoked = true;
 
 			if (ComputeGuardsState(p_Info, state->second.Id, event->second.Guards) == GUARD_STATE_E::OPENED)
 			{
@@ -751,7 +767,7 @@ namespace core {
 				}
 			}
 
-			m_fsmData.IsRecursivelyInvoked = false;
+			return true;
 		}
 
 		void CyclicRoutine()
@@ -764,6 +780,12 @@ namespace core {
 
 		void CyclicRoutine(const INFO_S& p_Info)
 		{
+			if (BeginProcessing("[fsm::CyclicRoutine()]") == false)
+			{
+				return;
+			}
+			const processing_scope processing{ *this };
+
 			if (m_fsmData.IsFunctional == false)
 			{
 				return;
@@ -873,6 +895,8 @@ namespace core {
 		}
 
 		void GenerateGraph() {
+			const exclusive_scope exclusive{ *this };
+
 			if (m_GraphOutputPath.empty() == true)
 			{
 				LogWarning("[fsm::GenerateGraph()] Output path is empty.");
@@ -901,7 +925,6 @@ namespace core {
 			CONTEXT_S& Context;
 
 			bool IsFunctional;
-			bool IsRecursivelyInvoked;
 
 			std::vector<std::string> LogIssues;
 			std::vector<std::string> LogWarnings;
@@ -1173,6 +1196,62 @@ namespace core {
 			timer->InternalState = TIMER_STATE_E::CREATED;
 		}
 
+		// Releases the fsm when Initialize, Invoke or CyclicRoutine returns.
+		struct processing_scope
+		{
+			fsm& Fsm;
+			~processing_scope()
+			{
+				Fsm.m_ProcessingThread.store(std::thread::id(), std::memory_order_relaxed);
+				Fsm.m_Lock.unlock();
+			}
+		};
+
+		// Holds the lock in the other public functions, unless the calling thread already holds it: an action may read the
+		// counts or generate the graph.
+		class exclusive_scope
+		{
+		public:
+			explicit exclusive_scope(fsm& p_Fsm)
+				: Fsm(p_Fsm), IsLocking(p_Fsm.m_ProcessingThread.load(std::memory_order_relaxed) != std::this_thread::get_id())
+			{
+				if (IsLocking == true)
+				{
+					Fsm.m_Lock.lock();
+				}
+			}
+
+			~exclusive_scope()
+			{
+				if (IsLocking == true)
+				{
+					Fsm.m_Lock.unlock();
+				}
+			}
+
+			exclusive_scope(const exclusive_scope&) = delete;
+			exclusive_scope& operator=(const exclusive_scope&) = delete;
+
+		private:
+			fsm& Fsm;
+			const bool IsLocking;
+		};
+
+		// Actions must not call Initialize, Invoke or CyclicRoutine: what an action finds out is acted upon by the guards of
+		// the transitions that follow it. Only the thread running the actions can find its own id in m_ProcessingThread, and
+		// it already holds the lock, so it can record the issue; locking again would deadlock.
+		bool BeginProcessing(const char* p_Caller)
+		{
+			if (m_ProcessingThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
+			{
+				LogIssue(std::string(p_Caller) + " Called from an action: actions must not drive the fsm, use guarded transitions instead");
+				return false;
+			}
+			m_Lock.lock();
+			m_ProcessingThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
+			return true;
+		}
+
 		void LogIssue(const std::string& p_Message)
 		{
 			m_fsmData.LogIssues.push_back(p_Message);
@@ -1188,8 +1267,12 @@ namespace core {
 
 		fsm_data m_fsmData;
 
+		LOCK_T m_Lock;
+		// The thread running Initialize, Invoke or CyclicRoutine; none otherwise.
+		std::atomic<std::thread::id> m_ProcessingThread;
+
 		std::filesystem::path m_GraphOutputPath;
-		FsmGraphFct<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E>* m_GraphGeneratorFct;
+		FsmGraphFct<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>* m_GraphGeneratorFct;
 
 		std::map<ACTIONS_E, fsm_action_data> m_Actions;
 		std::map<GUARDS_E, fsm_guard_data> m_Guards;
