@@ -103,6 +103,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 			field("Port", form.Port, "any");
 			m_Ui.Choice(FieldRow(content, "Transport"), "transport", Transports, form.Transport, isEditable);
 			field("Name", form.Name, "local");
+			field("Clients", form.Clients, "1");
 			field("Password", form.Password, "none", true);
 			break;
 		case app_mode::SERVER: {

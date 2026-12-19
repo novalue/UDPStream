@@ -1236,7 +1236,7 @@ void session_link::FlushAck(uint64_t nowUs) {
 // The amplification limit is checked before each PROBE.
 static constexpr uint64_t ProbeDatagramSize = HeaderSize + FrameHeaderSize + sizeof(probe_payload) + PacketTagSize;
 
-std::unique_ptr<session_definition> server_session::MakeDefinition(const session_config& config) {
+std::unique_ptr<session_definition> server_session::MakeDefinition(const session_config& config, nv::log_sink* logSink) {
 	using guard_state = session_definition::GUARD_STATE_E;
 	using state = session_state;
 	using event = session_event;
@@ -1245,6 +1245,7 @@ std::unique_ptr<session_definition> server_session::MakeDefinition(const session
 	using action = session_action;
 
 	auto definition = std::make_unique<session_definition>("server_session", state::AUTHENTICATING);
+	definition->SetLogSink(logSink);
 
 	definition->CreateState(state::AUTHENTICATING, "AUTHENTICATING");
 	definition->CreateState(state::CONNECTED, "CONNECTED");

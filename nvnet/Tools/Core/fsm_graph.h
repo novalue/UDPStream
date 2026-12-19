@@ -2,6 +2,9 @@
 
 #include <functional>
 #include <fstream>
+#include <string_view>
+
+#include "../type_string.h"
 
 namespace core {
 	// The default lock of an fsm: for an fsm used by a single thread, which then pays nothing for locking.
@@ -26,7 +29,7 @@ namespace core {
 
 	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E, typename LOCK_T>
 	void DefaultFsmGraphGenerator (const fsm_instance<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>& p_Fsm, std::ofstream& p_OutputFile) {
-		auto Escape = [](const std::string& p_Text) -> std::string
+		auto Escape = [](std::string_view p_Text) -> std::string
 		{
 			std::string result;
 			result.reserve(p_Text.size());
@@ -221,7 +224,7 @@ namespace core {
 
 		const auto& definition = p_Fsm.m_Definition;
 		const auto& m_States = definition.m_States;
-		const std::string graphName = definition.m_Name + " #" + std::to_string(p_Fsm.m_InstanceId);
+		const nv::string graphName = nv::string::Format<"%^ #%^">(definition.m_Name, p_Fsm.m_InstanceId);
 
 		p_OutputFile << "digraph FSM {\n";
 		p_OutputFile << "    graph [rankdir=LR, compound=true, fontname=\"Consolas\", bgcolor=\"white\", nodesep=0.7, ranksep=1.0, dpi = 300];\n";
@@ -327,10 +330,8 @@ namespace core {
 					continue;
 				}
 
-				const std::string eventId =
-					"event_" +
-					std::to_string(p_Fsm.toIntegral(sourceState.Id)) + "_" +
-					std::to_string(p_Fsm.toIntegral(event.Id));
+				const nv::string eventIdText = nv::string::Format<"event_%^_%^">(p_Fsm.toIntegral(sourceState.Id), p_Fsm.toIntegral(event.Id));
+				const std::string_view eventId = eventIdText.View();
 
 				p_OutputFile << "    " << eventId
 					<< " [shape=box, style=\"rounded,filled\", "
@@ -359,10 +360,8 @@ namespace core {
 					continue;
 				}
 
-				const std::string timerId =
-					"timer_" +
-					std::to_string(p_Fsm.toIntegral(sourceState.Id)) + "_" +
-					std::to_string(p_Fsm.toIntegral(timer->Id));
+				const nv::string timerIdText = nv::string::Format<"timer_%^_%^">(p_Fsm.toIntegral(sourceState.Id), p_Fsm.toIntegral(timer->Id));
+				const std::string_view timerId = timerIdText.View();
 
 				std::ostringstream timerLabel;
 				timerLabel << "<TABLE BORDER=\"0\" CELLSPACING=\"0\" CELLPADDING=\"4\">"; 

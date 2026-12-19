@@ -46,6 +46,11 @@ void delay_histogram::Add(uint64_t delayUs) noexcept {
 	++m_Count;
 }
 
+void delay_histogram::Merge(const delay_histogram& other) noexcept {
+	for (uint32_t index = 0; index < BucketCount; ++index) m_Buckets[index] += other.m_Buckets[index];
+	m_Count += other.m_Count;
+}
+
 void delay_histogram::Clear() noexcept {
 	m_Buckets.fill(0);
 	m_Count = 0;

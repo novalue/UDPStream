@@ -86,6 +86,8 @@ public:
 	bool Start(const join_config& config, std::string& error);
 	// Leaves the server and ends the thread.
 	void Stop();
+	// Tells the thread to leave without waiting for it, so that several joiners leave together; Stop then waits.
+	void RequestStop() noexcept { m_IsStopping = true; }
 	bool IsRunning() const noexcept { return m_Thread.joinable(); }
 
 	// Takes effect at once, the generator's schedule starting over.
@@ -108,6 +110,8 @@ private:
 	nv::logger m_Log;
 	join_config m_Config;
 	std::string m_ServerName;
+	// "name: " before the log lines of a named client, telling apart several in one log.
+	nv::string m_LogPrefix;
 	std::thread m_Thread;
 	std::atomic<bool> m_IsStopping{ false };
 	std::atomic<bool> m_IsClearRequested{ false };

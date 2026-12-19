@@ -7,8 +7,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
+#include "Tools/type_map.h"
 
 namespace gui {
 
@@ -76,6 +76,7 @@ public:
 	float Descent() const noexcept { return m_Descent; }
 	float LineHeight() const noexcept { return m_Ascent + m_Descent; }
 
+	// Valid until the next call: making a glyph moves the others.
 	const glyph& Glyph(uint32_t codepoint);
 	float Measure(std::string_view text);
 	// The byte offset in text of the character boundary closest to x.
@@ -87,7 +88,7 @@ private:
 	float m_Scale = 0;
 	float m_Ascent = 0;
 	float m_Descent = 0;
-	std::unordered_map<uint32_t, glyph> m_Glyphs;
+	nv::map<uint32_t, glyph, nv::MapKind::Unordered> m_Glyphs;
 	std::vector<line_segment> m_Lines;
 	std::vector<float> m_Accumulation;
 };

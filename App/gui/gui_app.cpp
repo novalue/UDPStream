@@ -92,6 +92,7 @@ void application::LoadSettings() {
 		else if (name == "local.port") m_Forms[0].Port = value;
 		else if (name == "local.transport") m_Forms[0].Transport = value == "tcp" ? 1 : 0;
 		else if (name == "local.name") m_Forms[0].Name = value;
+		else if (name == "local.clients") m_Forms[0].Clients = value;
 		else if (name == "server.bind") m_Forms[1].Bind = value;
 		else if (name == "server.port") m_Forms[1].Port = value;
 		else if (name == "server.udp") m_Forms[1].IsUdp = value != "0";
@@ -120,6 +121,7 @@ void application::SaveSettings() const {
 	file << "local.port=" << m_Forms[0].Port << '\n';
 	file << "local.transport=" << (m_Forms[0].Transport == 1 ? "tcp" : "udp") << '\n';
 	file << "local.name=" << m_Forms[0].Name << '\n';
+	file << "local.clients=" << m_Forms[0].Clients << '\n';
 	file << "server.bind=" << m_Forms[1].Bind << '\n';
 	file << "server.port=" << m_Forms[1].Port << '\n';
 	file << "server.udp=" << (m_Forms[1].IsUdp ? 1 : 0) << '\n';
@@ -183,6 +185,9 @@ bool application::ParseArguments(int argc, char** argv, std::string& error) {
 			else if (name == "bind") form.Bind = value;
 			else if (name == "name") form.Name = value;
 			else if (name == "password") form.Password = value;
+			else if (name == "clients" && m_Mode == app_mode::LOCAL && isNumber && number >= 1 && number <= app::MaxLocalClients) {
+				form.Clients = value;
+			}
 			else if (name == "type" && app::ParseTrafficType(value, m_Traffic.Type)) {}
 			else if (name == "size" && isNumber && number >= app::MinTrafficSize && number <= app::MaxTrafficSize) m_Traffic.Size = number;
 			else if (name == "rate" && isNumber && number <= app::MaxTrafficRate) {
@@ -223,7 +228,23 @@ app::host* application::Host() noexcept {
 }
 
 app::joiner* application::Join() noexcept {
-	return m_Local != nullptr ? &m_Local->Join : m_Join.get();
+	if (m_Local == nullptr) return m_Join.get();
+	if (m_Local->Joins.empty()) return nullptr;
+	return m_Local->Joins[std::min(m_SelectedJoin, m_Local->Joins.size() - 1)].get();
+}
+
+nv::string application::JoinName(size_t index) const {
+	if (m_Mode != app_mode::LOCAL) return {};
+	if (m_JoinIds.size() <= 1) return m_LocalName;
+	return nv::string::Format<"%^-%^">(m_LocalName, index + 1);
+}
+
+void application::SelectJoin(size_t index) {
+	if (index == m_SelectedJoin) return;
+	m_SelectedJoin = index;
+	m_Samples.clear();
+	m_Histograms = {};
+	m_LastFetchUs = 0;
 }
 
 app::proxy* application::Proxy() noexcept {
@@ -283,7 +304,14 @@ bool application::StartLocal(std::string& error) {
 	config.ToClient = m_Impairments[1];
 	config.Transport = form.Transport == 1 ? net::transport_type::TCP : net::transport_type::UDP;
 	if (!Trim(form.Name).empty()) config.Name = Trim(form.Name);
+	if (!Trim(form.Clients).empty() && (!ParseUnsigned(Trim(form.Clients), config.Clients) || config.Clients < 1 ||
+										   config.Clients > app::MaxLocalClients)) {
+		error = nv::string::Format<"the clients are 1 to %^">(app::MaxLocalClients);
+		return false;
+	}
 	config.Traffic = m_Traffic;
+	m_LocalName = config.Name;
+	m_JoinIds.assign(config.Clients, 0);
 	std::string warning;
 	const net::crypto::identity_key identity = LoadServerIdentity(warning);
 	if (!warning.empty()) Note<"warning: %^">(nv::LogLevel::Warning, warning);
@@ -403,6 +431,9 @@ void application::ClearData() {
 	m_Status = {};
 	m_Histograms = {};
 	m_SelectedPeer = 0;
+	m_JoinIds.clear();
+	m_JoinsConnected = 0;
+	m_SelectedJoin = 0;
 	m_ProxyPoints.clear();
 	m_HasProxyCounters = false;
 	m_ProxyCounters[0] = m_ProxyCounters[1] = {};
@@ -413,14 +444,23 @@ void application::ClearData() {
 void application::Fetch() {
 	const uint64_t nowUs = net::NowUs();
 	m_LastFetchUs = nowUs;
+	if (m_Local != nullptr) {
+		m_JoinIds.resize(m_Local->Joins.size());
+		m_JoinsConnected = 0;
+		for (size_t index = 0; index < m_Local->Joins.size(); ++index) {
+			const app::join_status status = m_Local->Joins[index]->Status();
+			m_JoinIds[index] = status.ClientId;
+			if (status.State == app::join_state::CONNECTED) ++m_JoinsConnected;
+		}
+	}
 	if (app::joiner* join = Join()) {
 		m_Status = join->Status();
-		join->History(m_Samples);
+		if (IsClientView()) join->History(m_Samples);
 		join->Histograms(m_Histograms);
 	}
 	if (app::host* server = Host()) {
 		server->Peers(m_Peers);
-		if (m_Mode == app_mode::SERVER) {
+		if (IsServerView()) {
 			const bool isFound = std::any_of(m_Peers.begin(), m_Peers.end(), [&](const app::peer_info& peer) { return peer.ClientId == m_SelectedPeer; });
 			if (!isFound) m_SelectedPeer = 0;
 			if (m_SelectedPeer == 0 || !server->PeerHistory(m_SelectedPeer, m_Samples)) server->TotalHistory(m_Samples);
@@ -543,7 +583,12 @@ bool application::ApplyRequests() {
 	}
 	if (m_IsTrafficPending && !m_Input.IsMouseDown) {
 		m_IsTrafficPending = false;
-		if (app::joiner* join = Join()) join->SetTraffic(m_Traffic);
+		if (m_Local != nullptr) {
+			for (const std::unique_ptr<app::joiner>& join : m_Local->Joins) join->SetTraffic(m_Traffic);
+		}
+		else if (app::joiner* join = Join()) {
+			join->SetTraffic(m_Traffic);
+		}
 	}
 	if (m_IsRedrawWanted) {
 		m_IsRedrawWanted = false;

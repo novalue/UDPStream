@@ -178,7 +178,7 @@ struct server_state final : io_handler {
 		  SlotMask(static_cast<uint32_t>((uint64_t(1) << SlotBits) - 1)),
 		  GenerationLimit(uint64_t(1) << (32 - SlotBits)),
 		  Pool(config.PoolMemoryLimit, (std::max)(config.Session.MaxMessageSize, MaxDatagramSize)),
-		  Definition(server_session::MakeDefinition(Config.Session)) {}
+		  Definition(server_session::MakeDefinition(Config.Session, Config.LogSink)) {}
 
 	struct slot {
 		// Guards Entry against the threads other than the I/O thread, which alone changes it.

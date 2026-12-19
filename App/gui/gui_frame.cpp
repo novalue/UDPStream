@@ -148,6 +148,10 @@ void application::TopBar(rect area) {
 		status = m_Error.empty() ? "Stopped" : "Failed";
 		if (!m_Error.empty()) statusColor = colors.Bad;
 	}
+	else if (m_Mode == app_mode::LOCAL && m_JoinIds.size() > 1) {
+		status = nv::string::Format<"connected %^/%^">(m_JoinsConnected, m_JoinIds.size());
+		statusColor = m_JoinsConnected == m_JoinIds.size() ? colors.Good : colors.Warning;
+	}
 	else if (HasJoin()) {
 		status = app::NameOf(m_Status.State);
 		switch (m_Status.State) {
@@ -264,13 +268,43 @@ int32_t application::Statistics(int32_t x, int32_t y, int32_t w, bool hasGraphs,
 			y = end + gap;
 		}
 	};
+	if (m_Mode == app_mode::LOCAL) next(ViewBar(x, y, w));
 	next(Tiles(x, y, w));
 	if (hasGraphs) {
 		next(Graphs(x, y, w));
-		if (HasJoin()) next(Histograms(x, y, w));
+		if (IsClientView()) next(Histograms(x, y, w));
 	}
 	if (hasTables) next(Tables(x, y, w));
 	return bottom;
+}
+
+int32_t application::ViewBar(int32_t x, int32_t y, int32_t w) {
+	const theme& colors = m_Ui.Colors();
+	static constexpr std::string_view Views[] = { "Clients", "Server" };
+	rect row{ x, y, w, m_Ui.ControlHeight() };
+	if (m_Ui.Choice(row.TakeLeft(m_Ui.Px(190), m_Ui.Px(12)), "view", Views, m_View)) {
+		m_Samples.clear();
+		m_LastFetchUs = 0;
+		m_IsRedrawWanted = true;
+	}
+	const size_t count = m_JoinIds.size();
+	if (IsServerView()) {
+		const auto selected = std::find_if(m_Peers.begin(), m_Peers.end(), [&](const app::peer_info& peer) { return peer.ClientId == m_SelectedPeer; });
+		nv::string shown = "all clients, their sums";
+		if (selected != m_Peers.end()) shown = selected->Name.empty() ? nv::string::Format<"client #%^">(selected->ClientId) : nv::string(selected->Name);
+		m_Ui.Label(row, nv::string::Format<"The server's view of %^: choose a client in the table">(shown), colors.TextDim);
+		return row.Bottom();
+	}
+	if (count > 1) {
+		const size_t current = std::min(m_SelectedJoin, count - 1);
+		if (m_Ui.Button(row.TakeLeft(m_Ui.Px(32), m_Ui.Px(4)), "<", button_style::NORMAL, current > 0)) SelectJoin(current - 1);
+		if (m_Ui.Button(row.TakeLeft(m_Ui.Px(32), m_Ui.Px(12)), ">", button_style::NORMAL, current + 1 < count)) SelectJoin(current + 1);
+		m_Ui.Label(row, nv::string::Format<"%^, %^ of %^: the traffic settings apply to all">(JoinName(current), current + 1, count), colors.Text);
+	}
+	else {
+		m_Ui.Label(row, "The client's view of its link", colors.TextDim);
+	}
+	return row.Bottom();
 }
 
 void application::Dashboard(rect area) {

@@ -43,7 +43,7 @@ int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 	const app::sample last = hasSamples ? app::Average(m_Samples, 10) : app::sample{};
 	auto value = [&](bool isKnown, nv::string text) { return isKnown ? std::move(text) : none; };
 
-	if (m_Mode == app_mode::LOCAL || m_Mode == app_mode::CLIENT) {
+	if (IsClientView()) {
 		const bool hasEcho = last.Echoes != 0;
 		tiles.push_back({ "Round trip", value(hasSamples, Milliseconds(last.RttMs)), hasEcho ? "echo p50 " + Milliseconds(last.EchoP50Ms) : "", colors.Series[0] });
 		tiles.push_back({ "Echo p95", value(hasEcho, Milliseconds(last.EchoP95Ms)), hasEcho ? "max " + Milliseconds(last.EchoMaxMs) : "", colors.Series[3] });
@@ -57,7 +57,7 @@ int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 		tiles.push_back({ "Clock offset", value(last.HasClock, nv::string::Format<"%^%.2^ ms">(PlusSign(last.OffsetMs), last.OffsetMs)),
 			last.HasDrift ? nv::string::Format<"drift %^%.1^ ppm">(PlusSign(last.DriftPpm), last.DriftPpm) : "", colors.Series[7] });
 	}
-	else if (m_Mode == app_mode::SERVER) {
+	else if (IsServerView()) {
 		tiles.push_back({ "Clients", nv::string::From(m_Peers.size()), m_SelectedPeer != 0 ? "one selected" : "all shown", colors.Series[0] });
 		tiles.push_back({ "Receiving", value(hasSamples, FormatRate(last.ReceiveRate)), "", colors.Series[4] });
 		tiles.push_back({ "Sending", value(hasSamples, FormatRate(last.SendRate)), "", colors.Series[1] });
@@ -130,7 +130,7 @@ int32_t application::Graphs(int32_t x, int32_t y, int32_t w) {
 		return result;
 	};
 	if (m_Mode != app_mode::PROXY) {
-		const bool isJoin = HasJoin();
+		const bool isJoin = IsClientView();
 		graph roundTrip{ "Round trip", &data.Times, { { "Link", tint[0], &data.Rtt } }, options("ms", value_kind::NUMBER, 1) };
 		graph oneWay{ "One-way delay", &data.Times, { { "Up", tint[2], &data.Outbound }, { "Down", tint[5], &data.Inbound } },
 			options("ms", value_kind::NUMBER, 1) };
@@ -193,7 +193,10 @@ int32_t application::Graphs(int32_t x, int32_t y, int32_t w) {
 int32_t application::Histograms(int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
 	const rect header{ x, y, w, m_Ui.ControlHeight() };
-	m_Canvas.Text(m_Fonts.Heading, header, "Delay distributions, since the start", colors.Text);
+	const nv::string title = m_JoinIds.size() > 1
+		? nv::string::Format<"Delay distributions of %^, since the start">(JoinName(std::min(m_SelectedJoin, m_JoinIds.size() - 1)))
+		: nv::string("Delay distributions, since the start");
+	m_Canvas.Text(m_Fonts.Heading, header, title, colors.Text);
 	if (m_Ui.Button({ header.Right() - m_Ui.Px(90), header.Y, m_Ui.Px(90), header.H }, "Clear")) {
 		if (app::joiner* join = Join()) join->ClearHistograms();
 		m_Histograms = {};
@@ -220,7 +223,7 @@ int32_t application::Tables(int32_t x, int32_t y, int32_t w) {
 		bottom = end;
 		y = end + gap;
 	};
-	if (HasJoin()) next(TrafficTable(x, y, w));
+	if (IsClientView()) next(TrafficTable(x, y, w));
 	if (m_Mode == app_mode::PROXY || (m_Mode == app_mode::LOCAL && Proxy() != nullptr)) next(ProxyTable(x, y, w));
 	if (m_Mode == app_mode::SERVER || m_Mode == app_mode::LOCAL) next(PeersTable(x, y, w));
 	return bottom;
@@ -270,7 +273,10 @@ int32_t application::ProxyTable(int32_t x, int32_t y, int32_t w) {
 
 int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
-	const bool isSelectable = m_Mode == app_mode::SERVER;
+	const bool isSelectable = IsServerView();
+	// Local, the clients' view: a row of a local client shows that client.
+	const bool isJoinSelectable = m_Mode == app_mode::LOCAL && !isSelectable && m_JoinIds.size() > 1;
+	const uint32_t shownJoinId = m_JoinIds.empty() ? 0 : m_JoinIds[std::min(m_SelectedJoin, m_JoinIds.size() - 1)];
 	const int32_t rowHeight = m_Ui.Px(28);
 	const int32_t rows = static_cast<int32_t>(m_Peers.size()) + (isSelectable ? 1 : 0) + (m_Peers.empty() ? 1 : 0);
 	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + (rows + 1) * rowHeight };
@@ -305,13 +311,20 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 		const rect row = content.TakeTop(rowHeight);
 		rect selectable = row;
 		const rect kick = selectable.TakeRight(kickWidth).Shrink(m_Ui.Px(3));
-		const bool isSelected = isSelectable && m_SelectedPeer == peer.ClientId;
+		const size_t joinIndex = static_cast<size_t>(std::find(m_JoinIds.begin(), m_JoinIds.end(), peer.ClientId) - m_JoinIds.begin());
+		const bool isRowSelectable = isSelectable || (isJoinSelectable && joinIndex < m_JoinIds.size());
+		const bool isSelected = isSelectable ? m_SelectedPeer == peer.ClientId : isJoinSelectable && shownJoinId != 0 && shownJoinId == peer.ClientId;
 		m_Ui.PushId(static_cast<uint64_t>(peer.ClientId));
 		if (isSelected) m_Canvas.FillRounded(row, radius, colors.Selection);
-		else if (isSelectable && m_Ui.IsHovered(selectable)) m_Canvas.FillRounded(row, radius, colors.ControlHover);
-		if (isSelectable && m_Ui.IsClicked(selectable, m_Ui.Id("row")) && !isSelected) {
-			m_SelectedPeer = peer.ClientId;
-			m_LastFetchUs = 0;
+		else if (isRowSelectable && m_Ui.IsHovered(selectable)) m_Canvas.FillRounded(row, radius, colors.ControlHover);
+		if (isRowSelectable && m_Ui.IsClicked(selectable, m_Ui.Id("row")) && !isSelected) {
+			if (isSelectable) {
+				m_SelectedPeer = peer.ClientId;
+				m_LastFetchUs = 0;
+			}
+			else {
+				SelectJoin(joinIndex);
+			}
 		}
 		const nv::string cells[] = { peer.Name.empty() ? nv::string::Format<"#%^">(peer.ClientId) : nv::string(peer.Name), nv::string(peer.Address.ToString()),
 			peer.Transport == net::transport_type::UDP ? "UDP" : "TCP",

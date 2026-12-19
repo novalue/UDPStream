@@ -20,6 +20,18 @@
 #include "app_store.h"
 #include "Tools/type_string.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 using namespace app;
 
 static volatile std::sig_atomic_t g_IsInterrupted = 0;
@@ -34,9 +46,10 @@ static constexpr nv::FormatLiteral Usage =
 	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P]\n"
 	"  nvnet_cli client HOST[:PORT] [--tcp] [--name N] [--password P] [--forget] [traffic]\n"
 	"  nvnet_cli proxy LISTEN_PORT SERVER_HOST[:PORT] [impairment]\n"
-	"  nvnet_cli local [--port N] [--tcp] [--password P] [traffic] [impairment]\n"
+	"  nvnet_cli local [--port N] [--tcp] [--password P] [--clients N] [traffic] [impairment]\n"
 	"\n"
-	"local runs a server, the proxy in front of it and a client through the proxy (UDP) or straight (TCP).\n"
+	"local runs a server, the proxy in front of it and clients through the proxy (UDP) or straight (TCP):\n"
+	"  --clients N     1 to 64 alike, named NAME-1, NAME-2... with a line for all and the server's for each (1)\n"
 	"\n"
 	"traffic: messages the server echoes back, for delays and losses\n"
 	"  --rate N        messages per second, 0 for none (100)\n"
@@ -73,6 +86,8 @@ struct options {
 	impairment Down;
 	double DurationS = 0;
 	bool IsQuiet = false;
+	// Local only: 0 when not given.
+	uint32_t Clients = 0;
 };
 
 static bool ParseNumber(std::string_view text, double& value) {
@@ -108,6 +123,18 @@ static bool ParseImpairment(std::string_view name, double value, options& parsed
 	return true;
 }
 
+static bool TakesValue(std::string_view name) {
+	for (const std::string_view known : { "bind", "name", "password", "type", "port", "rate", "size", "duration", "clients" }) {
+		if (name == known) return true;
+	}
+	if (name.starts_with("up-")) name.remove_prefix(3);
+	else if (name.starts_with("down-")) name.remove_prefix(5);
+	for (const std::string_view known : { "loss", "burst", "delay", "jitter", "duplicate", "bandwidth", "queue" }) {
+		if (name == known) return true;
+	}
+	return false;
+}
+
 static bool ParseOptions(int argc, char** argv, options& parsed, std::string& error) {
 	for (int index = 2; index < argc; ++index) {
 		const std::string_view argument = argv[index];
@@ -121,6 +148,10 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 		else if (name == "forget") parsed.IsForget = true;
 		else if (name == "quiet") parsed.IsQuiet = true;
 		else {
+			if (!TakesValue(name)) {
+				error = "unknown option --" + std::string(name);
+				return false;
+			}
 			if (index + 1 >= argc) {
 				error = "--" + std::string(name) + " needs a value";
 				return false;
@@ -138,16 +169,29 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 				}
 			}
 			else if (!isNumber) {
-				error = "--" + std::string(name) + ": " + std::string(text) + " is not a number, or an unknown option";
+				error = "--" + std::string(name) + ": " + std::string(text) + " is not a number";
 				return false;
 			}
-			else if (name == "port" && value <= 65535) parsed.Port = static_cast<int>(value);
+			else if (name == "port") {
+				if (value > 65535) {
+					error = "--port: " + std::string(text) + " is out of range, up to 65535";
+					return false;
+				}
+				parsed.Port = static_cast<int>(value);
+			}
 			else if (name == "rate") {
 				parsed.Traffic.IsEnabled = value >= 1;
 				parsed.Traffic.Rate = value >= 1 ? static_cast<uint32_t>(value) : parsed.Traffic.Rate;
 			}
 			else if (name == "size") parsed.Traffic.Size = static_cast<uint32_t>(value);
 			else if (name == "duration") parsed.DurationS = value;
+			else if (name == "clients") {
+				if (value < 1 || value > MaxLocalClients || value != static_cast<double>(static_cast<uint32_t>(value))) {
+					error = nv::string::Format<"--clients: %^ is out of range, 1 to %^">(text, MaxLocalClients);
+					return false;
+				}
+				parsed.Clients = static_cast<uint32_t>(value);
+			}
 			else if (!ParseImpairment(name, value, parsed)) {
 				error = "unknown option --" + std::string(name);
 				return false;
@@ -179,8 +223,42 @@ static const char* PlusSign(double value) {
 	return std::signbit(value) ? "" : "+";
 }
 
-static void Print(std::string_view text) {
-	std::fwrite(text.data(), 1, text.size(), stdout);
+static void Print(std::string_view text, FILE* stream = stdout) {
+	std::fwrite(text.data(), 1, text.size(), stream);
+}
+
+// True for a terminal that shows colours, unless NO_COLOR is set (no-color.org).
+static bool ShowsColors(FILE* stream) {
+#ifdef _WIN32
+	// The size it needs, ending zero included: 0 when NO_COLOR is not set, 1 when it is empty.
+	if (GetEnvironmentVariableA("NO_COLOR", nullptr, 0) > 1) return false;
+	// Fails for a file or a pipe.
+	const HANDLE handle = GetStdHandle(stream == stderr ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+	DWORD mode = 0;
+	return GetConsoleMode(handle, &mode) != 0 && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+#else
+	if (const char* noColor = std::getenv("NO_COLOR"); noColor != nullptr && noColor[0] != '\0') return false;
+	const char* terminal = std::getenv("TERM");
+	return isatty(fileno(stream)) != 0 && (terminal == nullptr || std::string_view(terminal) != "dumb");
+#endif
+}
+
+static bool g_IsOutputColored = false;
+static bool g_IsErrorColored = false;
+
+// "warning: " or "error: ", coloured when asked; nothing for the other levels.
+static std::string_view LevelLabel(nv::LogLevel level, bool isColored) {
+	switch (level) {
+	case nv::LogLevel::Warning: return isColored ? "\x1b[1;33mwarning:\x1b[0m " : "warning: ";
+	case nv::LogLevel::Issue: return isColored ? "\x1b[1;31merror:\x1b[0m " : "error: ";
+	default: return {};
+	}
+}
+
+// What the program itself has to say about a problem: to stderr, after what was printed so far.
+static void Report(nv::LogLevel level, std::string_view text) {
+	std::fflush(stdout);
+	Print(nv::string::Format<"%^%^\n">(LevelLabel(level, g_IsErrorColored), text), stderr);
 }
 
 static double Seconds(uint64_t fromUs) {
@@ -198,7 +276,8 @@ public:
 		for (const event_log::event& value : m_Events) {
 			// At least 7 wide, as printf's %7.2f: a longer value would lose its first digits.
 			const nv::string seconds = nv::string::Format<"%.2^">(value.TimeUs >= m_StartUs ? static_cast<double>(value.TimeUs - m_StartUs) / 1e6 : 0.0);
-			Print(nv::string::Format<"%>*^s  %^\n">((std::max)(uint64_t{ 7 }, seconds.Size()), seconds, value.Text));
+			Print(nv::string::Format<"%>*^s  %^%^\n">((std::max)(uint64_t{ 7 }, seconds.Size()), seconds, LevelLabel(value.Level, g_IsOutputColored),
+				value.Text));
 		}
 		std::fflush(stdout);
 	}
@@ -270,6 +349,48 @@ static void PrintTotals(const join_status& status, const join_histograms& histog
 	}
 }
 
+// Local clients together: how many are connected, their round trips, and their traffic summed.
+static void PrintClients(uint64_t second, const std::vector<std::unique_ptr<joiner>>& joins, std::vector<traffic_totals>& previous) {
+	size_t connected = 0;
+	double rttSum = 0, rttMin = 0, rttMax = 0, sendRate = 0, receiveRate = 0;
+	traffic_totals delta;
+	bool isTraffic = false;
+	std::vector<sample> samples;
+	previous.resize(joins.size());
+	for (size_t index = 0; index < joins.size(); ++index) {
+		const join_status status = joins[index]->Status();
+		isTraffic |= status.Traffic.IsEnabled;
+		delta.Sent += status.Totals.Sent - previous[index].Sent;
+		delta.Echoed += status.Totals.Echoed - previous[index].Echoed;
+		delta.Lost += status.Totals.Lost - previous[index].Lost;
+		delta.Refused += status.Totals.Refused - previous[index].Refused;
+		previous[index] = status.Totals;
+		if (status.State != join_state::CONNECTED) continue;
+		joins[index]->History(samples);
+		const sample value = Average(samples, 10);
+		rttMin = connected == 0 ? value.RttMs : (std::min)(rttMin, static_cast<double>(value.RttMs));
+		rttMax = connected == 0 ? value.RttMs : (std::max)(rttMax, static_cast<double>(value.RttMs));
+		rttSum += value.RttMs;
+		sendRate += value.SendRate;
+		receiveRate += value.ReceiveRate;
+		++connected;
+	}
+	nv::string line = nv::string::Format<"%^s clients %^/%^ connected">(second, connected, joins.size());
+	if (connected != 0) {
+		line.AppendFormat<" | rtt %.1^ ms (%.1^ to %.1^) | out %^ in %^">(rttSum / static_cast<double>(connected), rttMin, rttMax, Rate(sendRate),
+			Rate(receiveRate));
+	}
+	if (isTraffic) {
+		const double lossPercent =
+			delta.Echoed + delta.Lost != 0 ? 100.0 * static_cast<double>(delta.Lost) / static_cast<double>(delta.Echoed + delta.Lost) : 0.0;
+		line.AppendFormat<" | %^ sent %^ echoed, %.1^\\% lost">(delta.Sent, delta.Echoed, lossPercent);
+		if (delta.Refused != 0) line.AppendFormat<", %^ refused">(delta.Refused);
+	}
+	line += '\n';
+	Print(line);
+	std::fflush(stdout);
+}
+
 static void PrintHost(uint64_t second, host& server, std::vector<peer_info>& peers) {
 	server.Peers(peers);
 	std::vector<sample> total;
@@ -313,7 +434,7 @@ static host_config MakeHostConfig(const options& parsed, uint16_t defaultPort) {
 static net::crypto::identity_key LoadServerIdentity() {
 	std::string warning;
 	net::crypto::identity_key identity = LoadIdentity(warning);
-	if (!warning.empty()) Print(nv::string::Format<"warning: %^\n">(warning));
+	if (!warning.empty()) Report(nv::LogLevel::Warning, warning);
 	Print(nv::string::Format<"server identity %^\n">(Fingerprint(identity.Public())));
 	return identity;
 }
@@ -323,7 +444,7 @@ static int RunServer(const options& parsed) {
 	host server(log);
 	std::string error;
 	if (!server.Start(MakeHostConfig(parsed, DefaultPort), LoadServerIdentity(), error)) {
-		Print(nv::string::Format<"error: %^\n">(error));
+		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
 	runner run(log, parsed);
@@ -350,12 +471,12 @@ static int FinishJoin(joiner& join, runner& run) {
 
 static int RunClient(const options& parsed) {
 	if (parsed.Positional.size() != 1) {
-		Print("error: client needs the server, HOST[:PORT]\n");
+		Report(nv::LogLevel::Issue, "client needs the server, HOST[:PORT]");
 		return 2;
 	}
 	join_config config;
 	if (!ParseHostPort(parsed.Positional[0], config.Host, config.Port)) {
-		Print(nv::string::Format<"error: %^ is not HOST[:PORT]\n">(parsed.Positional[0]));
+		Report(nv::LogLevel::Issue, nv::string::Format<"%^ is not HOST[:PORT]">(parsed.Positional[0]));
 		return 2;
 	}
 	known_hosts hosts;
@@ -372,7 +493,7 @@ static int RunClient(const options& parsed) {
 	joiner join(log);
 	std::string error;
 	if (!join.Start(config, error)) {
-		Print(nv::string::Format<"error: %^\n">(error));
+		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
 	runner run(log, parsed);
@@ -392,21 +513,21 @@ static int RunClient(const options& parsed) {
 
 static int RunProxy(const options& parsed) {
 	if (parsed.Positional.size() != 2) {
-		Print("error: proxy needs the port to listen on and the server, HOST[:PORT]\n");
+		Report(nv::LogLevel::Issue, "proxy needs the port to listen on and the server, HOST[:PORT]");
 		return 2;
 	}
 	double listenPort = 0;
 	std::string host;
 	uint16_t port = DefaultPort;
 	if (!ParseNumber(parsed.Positional[0], listenPort) || listenPort > 65535 || !ParseHostPort(parsed.Positional[1], host, port)) {
-		Print("error: proxy LISTEN_PORT SERVER_HOST[:PORT]\n");
+		Report(nv::LogLevel::Issue, "proxy LISTEN_PORT SERVER_HOST[:PORT]");
 		return 2;
 	}
 	int resolveError = 0;
 	proxy_config config;
 	config.Server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
 	if (!config.Server.IsValid()) {
-		Print(nv::string::Format<"error: cannot resolve %^ (error %^)\n">(host, resolveError));
+		Report(nv::LogLevel::Issue, nv::string::Format<"cannot resolve %^ (error %^)">(host, resolveError));
 		return 1;
 	}
 	config.Listen = net::Resolve(parsed.Bind, static_cast<uint16_t>(listenPort), config.Server.Family, resolveError);
@@ -422,7 +543,7 @@ static int RunProxy(const options& parsed) {
 	proxy relay;
 	std::string error;
 	if (!relay.Start(config, error)) {
-		Print(nv::string::Format<"error: %^\n">(error));
+		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
 	Print(nv::string::Format<"proxy on %^ to %^\n">(relay.Address().ToString(), config.Server.ToString()));
@@ -446,43 +567,91 @@ static int RunLocal(const options& parsed) {
 	config.Host.IsUdp = config.Host.IsTcp = true;
 	if (!parsed.Name.empty()) config.Name = parsed.Name;
 	config.Traffic = parsed.Traffic;
+	config.Clients = (std::max)(parsed.Clients, 1u);
 
 	event_log log;
 	local_node node(log);
 	std::string error;
 	if (!node.Start(config, LoadServerIdentity(), error)) {
-		Print(nv::string::Format<"error: %^\n">(error));
+		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
 	if (node.Proxy.IsRunning()) Print(nv::string::Format<"proxy on %^\n">(node.Proxy.Address().ToString()));
 	runner run(log, parsed);
+	const bool isSingle = node.Joins.size() == 1;
 	std::vector<sample> samples;
-	traffic_totals previous;
+	std::vector<traffic_totals> previous(node.Joins.size());
+	std::vector<peer_info> peers;
 	path_counters counters[2];
 	while (run.Wait()) {
 		if (parsed.IsQuiet) continue;
-		const join_status status = node.Join.Status();
-		node.Join.History(samples);
-		PrintJoin(run.Second(), status, samples, previous);
-		previous = status.Totals;
+		if (isSingle) {
+			const join_status status = node.Joins[0]->Status();
+			node.Joins[0]->History(samples);
+			PrintJoin(run.Second(), status, samples, previous[0]);
+			previous[0] = status.Totals;
+		}
+		else {
+			PrintClients(run.Second(), node.Joins, previous);
+			PrintHost(run.Second(), node.Host, peers);
+		}
 		if (node.Proxy.IsRunning()) PrintProxy(run.Second(), node.Proxy, counters);
 	}
-	const int result = FinishJoin(node.Join, run);
+	if (isSingle) {
+		const int result = FinishJoin(*node.Joins[0], run);
+		node.Stop();
+		run.PrintEvents();
+		return result;
+	}
+
+	join_status sum;
+	join_histograms merged;
+	int result = 0;
+	for (size_t index = 0; index < node.Joins.size(); ++index) {
+		const join_status status = node.Joins[index]->Status();
+		join_histograms histograms;
+		node.Joins[index]->Histograms(histograms);
+		sum.Traffic = status.Traffic;
+		sum.Totals += status.Totals;
+		merged.RoundTrips.Merge(histograms.RoundTrips);
+		merged.Up.Merge(histograms.Up);
+		merged.Down.Merge(histograms.Down);
+		const nv::string name = nv::string::Format<"%^-%^">(config.Name, index + 1);
+		if (status.ClientId == 0 && status.State != join_state::CONNECTED) {
+			Report(nv::LogLevel::Issue, nv::string::Format<"%^ never joined">(name));
+			result = 1;
+		}
+		else if (status.Traffic.IsEnabled && status.Totals.Echoed == 0) {
+			Report(nv::LogLevel::Issue, nv::string::Format<"%^ got no echo">(name));
+			result = 1;
+		}
+	}
 	node.Stop();
 	run.PrintEvents();
+	if (sum.Traffic.IsEnabled) {
+		Print(nv::string::Format<"%^ clients together:\n">(node.Joins.size()));
+		PrintTotals(sum, merged);
+	}
 	return result;
 }
 
 int main(int argc, char** argv) {
+	g_IsOutputColored = ShowsColors(stdout);
+	g_IsErrorColored = ShowsColors(stderr);
 	const std::string mode = argc >= 2 ? argv[1] : "";
 	if (mode != "server" && mode != "client" && mode != "proxy" && mode != "local") {
-		Print(nv::string::Format<Usage>(ConfigDirectory().string()));
-		return mode.empty() || mode == "--help" || mode == "-h" ? 0 : 2;
+		const bool isAsked = mode.empty() || mode == "--help" || mode == "-h";
+		Print(nv::string::Format<Usage>(ConfigDirectory().string()), isAsked ? stdout : stderr);
+		return isAsked ? 0 : 2;
 	}
 	options parsed;
 	std::string error;
 	if (!ParseOptions(argc, argv, parsed, error)) {
-		Print(nv::string::Format<"error: %^\n">(error));
+		Report(nv::LogLevel::Issue, error);
+		return 2;
+	}
+	if (parsed.Clients != 0 && mode != "local") {
+		Report(nv::LogLevel::Issue, "--clients is for local");
 		return 2;
 	}
 	std::signal(SIGINT, OnInterrupt);

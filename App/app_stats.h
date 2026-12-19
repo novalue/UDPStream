@@ -111,6 +111,8 @@ public:
 	static constexpr double MinDelayUs = 10;
 
 	void Add(uint64_t delayUs) noexcept;
+	// Adds the other's counts, as if its delays were added here.
+	void Merge(const delay_histogram& other) noexcept;
 	void Clear() noexcept;
 	uint64_t Count() const noexcept { return m_Count; }
 	uint64_t Bucket(uint32_t index) const noexcept { return m_Buckets[index]; }

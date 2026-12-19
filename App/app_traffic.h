@@ -68,6 +68,17 @@ struct traffic_totals {
 	// Echoed before one sent earlier.
 	uint64_t Reordered = 0;
 	uint64_t Duplicates = 0;
+
+	traffic_totals& operator+=(const traffic_totals& other) noexcept {
+		Sent += other.Sent;
+		Refused += other.Refused;
+		Echoed += other.Echoed;
+		Lost += other.Lost;
+		Late += other.Late;
+		Reordered += other.Reordered;
+		Duplicates += other.Duplicates;
+		return *this;
+	}
 };
 
 // The client side: what was sent, matched with the echoes. Not thread-safe.

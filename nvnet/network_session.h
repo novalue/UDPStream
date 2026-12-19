@@ -695,8 +695,9 @@ protected:
 // CLOSED          the client was told why (REJECT or DISCONNECT, except when it left), and the host notified.
 class server_session final : private link_host {
 public:
-	// The definition of every session of a server with this configuration.
-	static std::unique_ptr<session_definition> MakeDefinition(const session_config& config);
+	// The definition of every session of a server with this configuration. Its issues and warnings, and those of the
+	// sessions, go to logSink too when there is one.
+	static std::unique_ptr<session_definition> MakeDefinition(const session_config& config, nv::log_sink* logSink = nullptr);
 
 	// address: where the client's AUTH came from, over transport. config: the server's, with the message sizes agreed with
 	// this client; the session keeps a copy.

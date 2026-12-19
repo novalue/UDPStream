@@ -869,6 +869,23 @@ static void TestSessionLifecycle() {
 	CHECK(fixture.Definition->GetIssuesCount() == 0 && fixture.Definition->GetWarningsCount() == 0);
 }
 
+static void TestDefinitionLog() {
+	std::printf("definition log\n");
+	std::vector<std::pair<nv::LogLevel, std::string>> entries;
+	nv::function_log_sink sink([&entries](const nv::log_entry& entry) {
+		CHECK(entry.Source == "fsm");
+		entries.emplace_back(entry.Level, std::string(entry.Text));
+	});
+	const std::unique_ptr<session_definition> definition = server_session::MakeDefinition(session_config{}, &sink);
+	CHECK(entries.empty());
+	definition->CreateState(session_state::CONNECTED, "CONNECTED");
+	definition->AddEvent(session_event::ACCEPT, static_cast<session_state>(99));
+	CHECK(entries.size() == 2 && definition->GetWarningsCount() == 1 && definition->GetIssuesCount() == 1);
+	CHECK(entries.size() == 2 && entries[0].first == nv::LogLevel::Warning && entries[0].second == "[server_session] State CONNECTED(1) already recorded");
+	CHECK(entries.size() == 2 && entries[1].first == nv::LogLevel::Issue && entries[1].second == "[server_session] [fsm::AddEvent(EVENTS_E, STATES_E)] Unknown state [99]");
+	CHECK(!definition->IsFunctional());
+}
+
 static void TestMemory() {
 	std::printf("memory per session\n");
 	session_fixture fixture;
@@ -1989,6 +2006,7 @@ int main() {
 	TestPacketMac();
 	TestSessionLifecycle();
 	TestAuthAnswers();
+	TestDefinitionLog();
 	TestMigration();
 	TestTcp();
 	TestMemory();

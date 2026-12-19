@@ -49,7 +49,7 @@ std::string MakeCredentials(const std::string& name, const std::string& password
 
 class host final : public net::server_handler {
 public:
-	explicit host(nv::log_sink& log) : m_Log("server", &log) {}
+	explicit host(nv::log_sink& log) : m_LogSink(log), m_Log("server", &log) {}
 	~host();
 
 	host(const host&) = delete;
@@ -88,6 +88,7 @@ private:
 
 	void RunSampler();
 
+	nv::log_sink& m_LogSink;
 	nv::logger m_Log;
 	host_config m_Config;
 	std::unique_ptr<net::server> m_Server;

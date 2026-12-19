@@ -42,6 +42,8 @@ struct session_form {
 	std::string Listen = "19031";
 	std::string Name;
 	std::string Password;
+	// Local: how many clients, 1 when empty.
+	std::string Clients;
 	// UDP, TCP.
 	int32_t Transport = 0;
 	bool IsUdp = true;
@@ -100,6 +102,11 @@ private:
 	app::joiner* Join() noexcept;
 	app::proxy* Proxy() noexcept;
 	bool HasJoin() const noexcept { return m_Mode == app_mode::LOCAL || m_Mode == app_mode::CLIENT; }
+	// What the statistics show: the server's view of its clients, or a client's own.
+	bool IsServerView() const noexcept { return m_Mode == app_mode::SERVER || (m_Mode == app_mode::LOCAL && m_View == 1); }
+	bool IsClientView() const noexcept { return HasJoin() && !IsServerView(); }
+	nv::string JoinName(size_t index) const;
+	void SelectJoin(size_t index);
 	void SetMode(app_mode mode);
 	void Fetch();
 	void SampleProxy(uint64_t nowUs);
@@ -137,6 +144,7 @@ private:
 	int32_t TrafficPanel(int32_t x, int32_t y, int32_t w);
 	int32_t ImpairmentPanel(app::proxy_direction direction, int32_t x, int32_t y, int32_t w);
 	int32_t Statistics(int32_t x, int32_t y, int32_t w, bool hasGraphs, bool hasTables);
+	int32_t ViewBar(int32_t x, int32_t y, int32_t w);
 	int32_t Tiles(int32_t x, int32_t y, int32_t w);
 	int32_t Graphs(int32_t x, int32_t y, int32_t w);
 	int32_t Histograms(int32_t x, int32_t y, int32_t w);
@@ -183,6 +191,13 @@ private:
 	std::vector<app::sample> m_Samples;
 	std::vector<app::peer_info> m_Peers;
 	uint32_t m_SelectedPeer = 0;
+	// Local: the clients' ids at the server, 0 until they joined, and the one shown.
+	std::vector<uint32_t> m_JoinIds;
+	size_t m_JoinsConnected = 0;
+	size_t m_SelectedJoin = 0;
+	nv::string m_LocalName;
+	// Local: 0 the clients, 1 the server.
+	int32_t m_View = 0;
 	std::deque<proxy_point> m_ProxyPoints;
 	app::path_counters m_ProxyCounters[2];
 	uint64_t m_ProxyCountersUs = 0;

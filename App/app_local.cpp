@@ -12,6 +12,10 @@ static net::endpoint Loopback(net::endpoint address) {
 }
 
 bool local_node::Start(const local_config& config, const net::crypto::identity_key& identity, std::string& error) {
+	if (config.Clients < 1 || config.Clients > MaxLocalClients) {
+		error = nv::string::Format<"1 to %^ clients">(MaxLocalClients);
+		return false;
+	}
 	const bool isUdp = config.Transport == net::transport_type::UDP;
 	if (isUdp ? !config.Host.IsUdp : !config.Host.IsTcp) {
 		error = isUdp ? "the server does not take UDP" : "the server does not take TCP";
@@ -42,15 +46,21 @@ bool local_node::Start(const local_config& config, const net::crypto::identity_k
 	else {
 		join.Address = Loopback(Host.TcpAddress());
 	}
-	if (!Join.Start(join, error)) {
-		Stop();
-		return false;
+	Joins.clear();
+	for (uint32_t index = 1; index <= config.Clients; ++index) {
+		if (config.Clients > 1) join.Name = nv::string::Format<"%^-%^">(config.Name, index);
+		Joins.push_back(std::make_unique<joiner>(m_Log));
+		if (!Joins.back()->Start(join, error)) {
+			Stop();
+			return false;
+		}
 	}
 	return true;
 }
 
 void local_node::Stop() {
-	Join.Stop();
+	for (const std::unique_ptr<joiner>& join : Joins) join->RequestStop();
+	for (const std::unique_ptr<joiner>& join : Joins) join->Stop();
 	Proxy.Stop();
 	Host.Stop();
 }

@@ -5,7 +5,6 @@
 #include <mutex>
 #include <thread>
 #include <set>
-#include <list>
 #include <chrono>
 #include <algorithm>
 #include <functional>
@@ -16,6 +15,8 @@
 #include <sstream>
 #include <vector>
 
+#include "../type_log.h"
+#include "../type_string.h"
 #include "enum.h"
 #include "fsm_graph.h"
 
@@ -32,6 +33,9 @@ namespace core {
 	//
 	// A definition is frozen when an instance first runs (Initialize, Invoke or CyclicRoutine): it is then read-only and can
 	// be shared by instances on any thread, and a later Create* or Add* is an issue that stops every instance using it.
+	//
+	// Issues and warnings, of the definition and of its instances, are kept and counted (GetIssuesCount, GetWarningsCount)
+	// and written to the definition's log sink, if any, with the source "fsm".
 	template<typename CONTEXT_S, typename INFO_S, typename STATES_E, typename EVENTS_E, typename TIMERS_E, typename TRANSITIONS_E, typename GUARDS_E, typename ACTIONS_E>
 	class fsm_definition {
 		template<typename INSTANCE_CONTEXT_S, typename INSTANCE_INFO_S, typename INSTANCE_STATES_E, typename INSTANCE_EVENTS_E, typename INSTANCE_TIMERS_E, typename INSTANCE_TRANSITIONS_E, typename INSTANCE_GUARDS_E, typename INSTANCE_ACTIONS_E, typename INSTANCE_LOCK_T>
@@ -85,10 +89,8 @@ namespace core {
 			return m_LogIssues.size();
 		}
 
-		void SetLogsPrinter(std::function<void(const std::string&)> p_LogsPrinter) {
-			if (IsConfigurable("[fsm::SetLogsPrinter()]") == false) return;
-			m_LogsPrinter = p_LogsPrinter;
-		}
+		// Set before Create* and Add* to also log the issues of the definition. The sink must outlive the definition.
+		void SetLogSink(nv::log_sink* p_Sink) { m_LogSink.store(p_Sink, std::memory_order_release); }
 
 		// ================================================================================================================================
 
@@ -101,7 +103,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("Action " + p_ActionName + "(" + std::to_string(toIntegral(p_Action)) + ") already recorded");
+				LogWarning<"Action %^(%^) already recorded">(p_ActionName, toIntegral(p_Action));
 			}
 		}
 
@@ -114,7 +116,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("Guard " + p_GuardName + "(" + std::to_string(toIntegral(p_Guard)) + ") already recorded");
+				LogWarning<"Guard %^(%^) already recorded">(p_GuardName, toIntegral(p_Guard));
 			}
 		}
 
@@ -127,7 +129,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("Transition " + p_TransitionName + "(" + std::to_string(toIntegral(p_Transition)) + ") already recorded");
+				LogWarning<"Transition %^(%^) already recorded">(p_TransitionName, toIntegral(p_Transition));
 			}
 		}
 
@@ -140,7 +142,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("Timer " + p_TimerName + "(" + std::to_string(toIntegral(p_Timer)) + ") already recorded");
+				LogWarning<"Timer %^(%^) already recorded">(p_TimerName, toIntegral(p_Timer));
 			}
 		}
 
@@ -153,7 +155,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("Event " + p_EventName + "(" + std::to_string(toIntegral(p_Event)) + ") already recorded");
+				LogWarning<"Event %^(%^) already recorded">(p_EventName, toIntegral(p_Event));
 			}
 		}
 
@@ -166,7 +168,7 @@ namespace core {
 			}
 			else
 			{
-				LogWarning("State " + p_StateName + "(" + std::to_string(toIntegral(p_State)) + ") already recorded");
+				LogWarning<"State %^(%^) already recorded">(p_StateName, toIntegral(p_State));
 			}
 		}
 
@@ -177,14 +179,14 @@ namespace core {
 			const auto& timer = m_Timers.find(p_Timer);
 			if (timer == m_Timers.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, TIMERS_E)] Unknown timer [" + std::to_string(toIntegral(p_Timer)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TIMERS_E)] Unknown timer [%^]">(toIntegral(p_Timer));
 				return;
 			}
 
 			const auto& action = m_Actions.find(p_Action);
 			if (action == m_Actions.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, TIMERS_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TIMERS_E)] Unknown action [%^]">(toIntegral(p_Action));
 				return;
 			}
 
@@ -193,8 +195,7 @@ namespace core {
 				timer->second.Actions.push_back(&action->second);
 			}
 			else {
-				LogIssue("[fsm::AddAction(ACTIONS_E, TIMERS_E)] The timer [" + std::to_string(toIntegral(p_Timer)) +
-					"] already executes the action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TIMERS_E)] The timer [%^] already executes the action [%^]">(toIntegral(p_Timer), toIntegral(p_Action));
 			}
 		}
 
@@ -205,21 +206,21 @@ namespace core {
 			const auto& transition = m_Transitions.find(p_Transition);
 			if (transition == m_Transitions.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] Unknown transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] Unknown transition [%^]">(toIntegral(p_Transition));
 				return;
 			}
 
 			const auto& action = m_Actions.find(p_Action);
 			if (action == m_Actions.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] Unknown action [%^]">(toIntegral(p_Action));
 				return;
 			}
 
 			const auto insertion = transition->second.UActions.insert(p_Action);
 			if (insertion.second == false) {
-				LogIssue("[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] The transition [" + std::to_string(toIntegral(p_Transition)) +
-					"] already executes the action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, TRANSITIONS_E)] The transition [%^] already executes the action [%^]">(
+					toIntegral(p_Transition), toIntegral(p_Action));
 			}
 			else {
 				// NOTE: Add a check of the action existing on the transition
@@ -234,21 +235,21 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 				return;
 			}
 
 			const auto& event = m_Events.find(p_Event);
 			if (event == m_Events.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown event [%^]">(toIntegral(p_Event));
 				return;
 			}
 
 			const auto& action = m_Actions.find(p_Action);
 			if (action == m_Actions.end())
 			{
-				LogIssue("[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Unknown action [%^]">(toIntegral(p_Action));
 				return;
 			}
 
@@ -265,8 +266,8 @@ namespace core {
 					stateEvent->second.Actions.push_back(&action->second);
 				}
 				else {
-					LogIssue("[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-						"] with the event [" + std::to_string(toIntegral(p_Event)) + "] executing the action [" + std::to_string(toIntegral(p_Action)) + "]");
+					LogIssue<"[fsm::AddAction(ACTIONS_E, EVENTS_E, STATES_E)] Already contains the state [%^] with the event [%^] executing the action [%^]">(
+						toIntegral(p_State), toIntegral(p_Event), toIntegral(p_Action));
 				}
 			}
 		}
@@ -278,14 +279,14 @@ namespace core {
 			const auto& action = m_Actions.find(p_Action);
 			if (action == m_Actions.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Unknown action [%^]">(toIntegral(p_Action));
 				return;
 			}
 
 			const auto& guard = m_Guards.find(p_Guard);
 			if (guard == m_Guards.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Unknown guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Unknown guard [%^]">(toIntegral(p_Guard));
 				return;
 			}
 
@@ -294,8 +295,7 @@ namespace core {
 				action->second.Guards.push_back(&guard->second);
 			}
 			else {
-				LogIssue("[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Already contains the guard [" + std::to_string(toIntegral(p_Guard)) +
-					"] on the action [" + std::to_string(toIntegral(p_Action)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, ACTIONS_E)] Already contains the guard [%^] on the action [%^]">(toIntegral(p_Guard), toIntegral(p_Action));
 			}
 		}
 
@@ -305,14 +305,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddEvent(EVENTS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddEvent(EVENTS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 				return;
 			}
 
 			const auto& event = m_Events.find(p_Event);
 			if (event == m_Events.end())
 			{
-				LogIssue("[fsm::AddEvent(EVENTS_E, STATES_E)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+				LogIssue<"[fsm::AddEvent(EVENTS_E, STATES_E)] Unknown event [%^]">(toIntegral(p_Event));
 				return;
 			}
 
@@ -323,8 +323,7 @@ namespace core {
 			}
 			else
 			{
-				LogIssue("[fsm::AddEvent(EVENTS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-					"] with the event [" + std::to_string(toIntegral(p_Event)) + "]");
+				LogIssue<"[fsm::AddEvent(EVENTS_E, STATES_E)] Already contains the state [%^] with the event [%^]">(toIntegral(p_State), toIntegral(p_Event));
 			}
 		}
 
@@ -335,14 +334,14 @@ namespace core {
 			const auto& timer = m_Timers.find(p_Timer);
 			if (timer == m_Timers.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, TIMERS_E)] Unknown timer [" + std::to_string(toIntegral(p_Timer)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, TIMERS_E)] Unknown timer [%^]">(toIntegral(p_Timer));
 				return;
 			}
 
 			const auto& guard = m_Guards.find(p_Guard);
 			if (guard == m_Guards.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, TIMERS_E)] Unknown guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, TIMERS_E)] Unknown guard [%^]">(toIntegral(p_Guard));
 				return;
 			}
 
@@ -351,8 +350,7 @@ namespace core {
 				timer->second.Guards.push_back(&guard->second);
 			}
 			else {
-				LogIssue("[fsm::AddGuard(GUARDS_E, TIMERS_E)] The timer [" + std::to_string(toIntegral(p_Timer)) +
-					"] already contains the guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, TIMERS_E)] The timer [%^] already contains the guard [%^]">(toIntegral(p_Timer), toIntegral(p_Guard));
 			}
 		}
 
@@ -363,14 +361,14 @@ namespace core {
 			const auto& transition = m_Transitions.find(p_Transition);
 			if (transition == m_Transitions.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] Unknown transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] Unknown transition [%^]">(toIntegral(p_Transition));
 			}
 			else
 			{
 				const auto& guard = m_Guards.find(p_Guard);
 				if (guard == m_Guards.end())
 				{
-					LogIssue("[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] Unknown guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+					LogIssue<"[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] Unknown guard [%^]">(toIntegral(p_Guard));
 				}
 				else
 				{
@@ -379,8 +377,8 @@ namespace core {
 						transition->second.Guards.push_back(&guard->second);
 					}
 					else {
-						LogIssue("[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] The transition [" + std::to_string(toIntegral(p_Transition)) +
-							"] already contains the guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+						LogIssue<"[fsm::AddGuard(GUARDS_E, TRANSITIONS_E)] The transition [%^] already contains the guard [%^]">(
+							toIntegral(p_Transition), toIntegral(p_Guard));
 					}
 				}
 			}
@@ -392,21 +390,21 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& event = m_Events.find(p_Event);
 				if (event == m_Events.end())
 				{
-					LogIssue("[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+					LogIssue<"[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown event [%^]">(toIntegral(p_Event));
 				}
 				else
 				{
 					const auto& guard = m_Guards.find(p_Guard);
 					if (guard == m_Guards.end())
 					{
-						LogIssue("[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+						LogIssue<"[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Unknown guard [%^]">(toIntegral(p_Guard));
 					}
 					else
 					{
@@ -423,8 +421,8 @@ namespace core {
 								stateEvent->second.Guards.push_back(&guard->second);
 							}
 							else {
-								LogIssue("[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-									"] with the event [" + std::to_string(toIntegral(p_Event)) + "] executing the guard [" + std::to_string(toIntegral(p_Guard)) + "]");
+								LogIssue<"[fsm::AddGuard(GUARDS_E, EVENTS_E, STATES_E)] Already contains the state [%^] with the event [%^] executing the guard [%^]">(
+									toIntegral(p_State), toIntegral(p_Event), toIntegral(p_Guard));
 							}
 						}
 					}
@@ -439,14 +437,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddTimer(TIMERS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddTimer(TIMERS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& timer = m_Timers.find(p_Timer);
 				if (timer == m_Timers.end())
 				{
-					LogIssue("[fsm::AddTimer(TIMERS_E, STATES_E)] Unknown timer [" + std::to_string(toIntegral(p_Timer)) + "]");
+					LogIssue<"[fsm::AddTimer(TIMERS_E, STATES_E)] Unknown timer [%^]">(toIntegral(p_Timer));
 				}
 				else
 				{
@@ -455,7 +453,7 @@ namespace core {
 						state->second.Timers.push_back(&timer->second);
 					}
 					else {
-						LogIssue("[fsm::AddTimer(TIMERS_E, STATES_E)] Already contains the timer [" + std::to_string(toIntegral(p_Timer)) + "]");
+						LogIssue<"[fsm::AddTimer(TIMERS_E, STATES_E)] Already contains the timer [%^]">(toIntegral(p_Timer));
 					}
 				}
 			}
@@ -468,14 +466,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& transition = m_Transitions.find(p_Transition);
 				if (transition == m_Transitions.end())
 				{
-					LogIssue("[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Unknown transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+					LogIssue<"[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Unknown transition [%^]">(toIntegral(p_Transition));
 				}
 				else
 				{
@@ -484,7 +482,7 @@ namespace core {
 						state->second.Transitions.push_back(&transition->second);
 					}
 					else {
-						LogIssue("[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Already contains the transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+						LogIssue<"[fsm::AddTransition(TRANSITIONS_E, STATES_E)] Already contains the transition [%^]">(toIntegral(p_Transition));
 					}
 				}
 			}
@@ -496,14 +494,14 @@ namespace core {
 			const auto& timer = m_Timers.find(p_Timer);
 			if (timer == m_Timers.end())
 			{
-				LogIssue("[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] Unknown timer [" + std::to_string(toIntegral(p_Timer)) + "]");
+				LogIssue<"[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] Unknown timer [%^]">(toIntegral(p_Timer));
 			}
 			else
 			{
 				const auto& transition = m_Transitions.find(p_Transition);
 				if (transition == m_Transitions.end())
 				{
-					LogIssue("[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] Unknown transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+					LogIssue<"[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] Unknown transition [%^]">(toIntegral(p_Transition));
 				}
 				else
 				{
@@ -512,8 +510,8 @@ namespace core {
 						timer->second.Transitions.push_back(&transition->second);
 					}
 					else {
-						LogIssue("[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] The timer [" + std::to_string(toIntegral(p_Timer)) +
-							"] already executes the transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+						LogIssue<"[fsm::AddTransition(TRANSITIONS_E, TIMERS_E)] The timer [%^] already executes the transition [%^]">(
+							toIntegral(p_Timer), toIntegral(p_Transition));
 					}
 				}
 			}
@@ -526,21 +524,21 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& event = m_Events.find(p_Event);
 				if (event == m_Events.end())
 				{
-					LogIssue("[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+					LogIssue<"[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown event [%^]">(toIntegral(p_Event));
 				}
 				else
 				{
 					const auto& transition = m_Transitions.find(p_Transition);
 					if (transition == m_Transitions.end())
 					{
-						LogIssue("[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+						LogIssue<"[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Unknown transition [%^]">(toIntegral(p_Transition));
 					}
 					else
 					{
@@ -557,8 +555,8 @@ namespace core {
 								stateEvent->second.Transitions.push_back(&transition->second);
 							}
 							else {
-								LogIssue("[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-									"] with the event [" + std::to_string(toIntegral(p_Event)) + "] executing the transition [" + std::to_string(toIntegral(p_Transition)) + "]");
+								LogIssue<"[fsm::AddTransition(TRANSITIONS_E, EVENTS_E, STATES_E)] Already contains the state [%^] with the event [%^] executing the transition [%^]">(
+									toIntegral(p_State), toIntegral(p_Event), toIntegral(p_Transition));
 							}
 						}
 					}
@@ -574,14 +572,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& action = m_Actions.find(p_Action);
 				if (action == m_Actions.end())
 				{
-					LogIssue("[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+					LogIssue<"[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Unknown action [%^]">(toIntegral(p_Action));
 				}
 				else
 				{
@@ -590,8 +588,8 @@ namespace core {
 						state->second.EntryActions.push_back(&action->second);
 					}
 					else {
-						LogIssue("[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-							"] with the entry action [" + std::to_string(toIntegral(p_Action)) + "]");
+						LogIssue<"[fsm::AddEntryAction(ACTIONS_E, STATES_E)] Already contains the state [%^] with the entry action [%^]">(
+							toIntegral(p_State), toIntegral(p_Action));
 					}
 				}
 			}
@@ -603,14 +601,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& action = m_Actions.find(p_Action);
 				if (action == m_Actions.end())
 				{
-					LogIssue("[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+					LogIssue<"[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Unknown action [%^]">(toIntegral(p_Action));
 				}
 				else
 				{
@@ -619,8 +617,8 @@ namespace core {
 						state->second.PeriodicActions.push_back(&action->second);
 					}
 					else {
-						LogIssue("[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-							"] with the periodic action [" + std::to_string(toIntegral(p_Action)) + "]");
+						LogIssue<"[fsm::AddPeriodicAction(ACTIONS_E, STATES_E)] Already contains the state [%^] with the periodic action [%^]">(
+							toIntegral(p_State), toIntegral(p_Action));
 					}
 				}
 			}
@@ -632,14 +630,14 @@ namespace core {
 			const auto& state = m_States.find(p_State);
 			if (state == m_States.end())
 			{
-				LogIssue("[fsm::AddExitAction(ACTIONS_E, STATES_E)] Unknown state [" + std::to_string(toIntegral(p_State)) + "]");
+				LogIssue<"[fsm::AddExitAction(ACTIONS_E, STATES_E)] Unknown state [%^]">(toIntegral(p_State));
 			}
 			else
 			{
 				const auto& action = m_Actions.find(p_Action);
 				if (action == m_Actions.end())
 				{
-					LogIssue("[fsm::AddExitAction(ACTIONS_E, STATES_E)] Unknown action [" + std::to_string(toIntegral(p_Action)) + "]");
+					LogIssue<"[fsm::AddExitAction(ACTIONS_E, STATES_E)] Unknown action [%^]">(toIntegral(p_Action));
 				}
 				else
 				{
@@ -648,8 +646,8 @@ namespace core {
 						state->second.ExitActions.push_back(&action->second);
 					}
 					else {
-						LogIssue("[fsm::AddExitAction(ACTIONS_E, STATES_E)] Already contains the state [" + std::to_string(toIntegral(p_State)) +
-							"] with the exit action [" + std::to_string(toIntegral(p_Action)) + "]");
+						LogIssue<"[fsm::AddExitAction(ACTIONS_E, STATES_E)] Already contains the state [%^] with the exit action [%^]">(
+							toIntegral(p_State), toIntegral(p_Action));
 					}
 				}
 			}
@@ -662,7 +660,7 @@ namespace core {
 			const auto initial = m_States.find(m_InitialState);
 			if (initial == m_States.end())
 			{
-				LogIssue("[fsm::Validate()] Unknown state [" + std::to_string(toIntegral(m_InitialState)) + "]");
+				LogIssue<"[fsm::Validate()] Unknown state [%^]">(toIntegral(m_InitialState));
 			}
 			else {
 
@@ -673,7 +671,7 @@ namespace core {
 					{
 						if (m_States.find(transition->State) == m_States.end())
 						{
-							LogIssue("[fsm::Validate()] Invalid transition target from state [" + std::to_string(toIntegral(stateId)) + "]");
+							LogIssue<"[fsm::Validate()] Invalid transition target from state [%^]">(toIntegral(stateId));
 						}
 					}
 
@@ -683,8 +681,7 @@ namespace core {
 						{
 							if (m_States.find(transition->State) == m_States.end())
 							{
-								LogIssue("[fsm::Validate()] Invalid timer transition target. state=" +
-									std::to_string(toIntegral(stateId)) + ", timer=" + std::to_string(toIntegral(timer->Id)));
+								LogIssue<"[fsm::Validate()] Invalid timer transition target. state=%^, timer=%^">(toIntegral(stateId), toIntegral(timer->Id));
 							}
 						}
 					}
@@ -695,8 +692,7 @@ namespace core {
 						{
 							if (m_States.find(transition->State) == m_States.end())
 							{
-								LogIssue("[fsm::Validate()] Invalid event transition target. state=" +
-									std::to_string(toIntegral(stateId)) + ", event=" + std::to_string(toIntegral(eventId)));
+								LogIssue<"[fsm::Validate()] Invalid event transition target. state=%^, event=%^">(toIntegral(stateId), toIntegral(eventId));
 							}
 						}
 					}
@@ -725,8 +721,10 @@ namespace core {
 			std::string Name;
 			ActionFct Fct;
 
-			std::list<fsm_guard_data*> Guards;
+			std::vector<fsm_guard_data*> Guards{};
 		};
+
+		struct fsm_state_data;
 
 		struct fsm_transition_data
 		{
@@ -734,9 +732,12 @@ namespace core {
 			std::string Name;
 			STATES_E State;
 
-			std::list<fsm_guard_data*> Guards;
-			std::list<fsm_action_data*> Actions;
-			std::set<ACTIONS_E> UActions;
+			std::vector<fsm_guard_data*> Guards{};
+			std::vector<fsm_action_data*> Actions{};
+			std::set<ACTIONS_E> UActions{};
+
+			// Resolved by Freeze; null when the state is unknown.
+			mutable const fsm_state_data* Target = nullptr;
 		};
 
 		struct fsm_timer_data
@@ -746,9 +747,9 @@ namespace core {
 			std::string Name;
 			std::chrono::nanoseconds Duration;
 
-			std::list<fsm_guard_data*> Guards;
-			std::list<fsm_action_data*> Actions;
-			std::list<fsm_transition_data*> Transitions;
+			std::vector<fsm_guard_data*> Guards{};
+			std::vector<fsm_action_data*> Actions{};
+			std::vector<fsm_transition_data*> Transitions{};
 		};
 
 		struct fsm_event_data
@@ -756,9 +757,9 @@ namespace core {
 			EVENTS_E Id;
 			std::string Name;
 
-			std::list<fsm_guard_data*> Guards;
-			std::list<fsm_action_data*> Actions;
-			std::list<fsm_transition_data*> Transitions;
+			std::vector<fsm_guard_data*> Guards{};
+			std::vector<fsm_action_data*> Actions{};
+			std::vector<fsm_transition_data*> Transitions{};
 		};
 
 		struct fsm_state_data
@@ -766,14 +767,17 @@ namespace core {
 			STATES_E Id;
 			std::string Name;
 
-			std::map<EVENTS_E, fsm_event_data> Events;
-			std::list<fsm_timer_data*> Timers;
+			std::map<EVENTS_E, fsm_event_data> Events{};
+			std::vector<fsm_timer_data*> Timers{};
 
-			std::list<fsm_action_data*> EntryActions;
-			std::list<fsm_action_data*> PeriodicActions;
-			std::list<fsm_action_data*> ExitActions;
+			std::vector<fsm_action_data*> EntryActions{};
+			std::vector<fsm_action_data*> PeriodicActions{};
+			std::vector<fsm_action_data*> ExitActions{};
 
-			std::list<fsm_transition_data*> Transitions;
+			std::vector<fsm_transition_data*> Transitions{};
+
+			// Built by Freeze when the event values are small: the handled events indexed by value, null when not handled.
+			mutable std::vector<const fsm_event_data*> EventTable{};
 		};
 
 		// ================================================================================================================================
@@ -820,31 +824,115 @@ namespace core {
 		{
 			std::call_once(m_FreezeOnce, [this] {
 				Validate();
+				BuildLookups();
 				m_IsFrozen.store(true, std::memory_order_release);
 			});
+		}
+
+		// Spares the running instances the map searches: transition targets become pointers and, when every event value is
+		// below DenseEventLimit, each state gets a table of its events indexed by value. Larger values keep the map search.
+		static constexpr uint64_t DenseEventLimit = 256;
+
+		void BuildLookups() const
+		{
+			for (const auto& [transitionId, transition] : m_Transitions)
+			{
+				transition.Target = FindState(transition.State);
+			}
+
+			uint64_t eventCount = 0;
+			for (const auto& [eventId, event] : m_Events)
+			{
+				if (toIntegral(eventId) >= DenseEventLimit)
+				{
+					return;
+				}
+				eventCount = std::max(eventCount, toIntegral(eventId) + 1);
+			}
+
+			m_KnownEvents.assign(eventCount, false);
+			for (const auto& [eventId, event] : m_Events)
+			{
+				m_KnownEvents[toIntegral(eventId)] = true;
+			}
+			for (const auto& [stateId, state] : m_States)
+			{
+				state.EventTable.assign(eventCount, nullptr);
+				for (const auto& [eventId, event] : state.Events)
+				{
+					state.EventTable[toIntegral(eventId)] = &event;
+				}
+			}
+			m_HasEventTables = true;
+		}
+
+		const fsm_state_data* FindState(STATES_E p_State) const
+		{
+			const auto state = m_States.find(p_State);
+			return state == m_States.end() ? nullptr : &state->second;
+		}
+
+		const fsm_event_data* FindEvent(const fsm_state_data& p_State, EVENTS_E p_Event) const
+		{
+			if (m_HasEventTables == true)
+			{
+				const uint64_t index = toIntegral(p_Event);
+				return index < p_State.EventTable.size() ? p_State.EventTable[index] : nullptr;
+			}
+			const auto event = p_State.Events.find(p_Event);
+			return event == p_State.Events.end() ? nullptr : &event->second;
+		}
+
+		bool IsKnownEvent(EVENTS_E p_Event) const
+		{
+			if (m_HasEventTables == true)
+			{
+				const uint64_t index = toIntegral(p_Event);
+				return index < m_KnownEvents.size() && m_KnownEvents[index] == true;
+			}
+			return m_Events.find(p_Event) != m_Events.end();
 		}
 
 		bool IsConfigurable(const char* p_Caller)
 		{
 			if (IsFrozen() == true)
 			{
-				LogIssue(std::string(p_Caller) + " The definition is used by an instance and can no longer change");
+				LogIssue<"%^ The definition is used by an instance and can no longer change">(p_Caller);
 				return false;
 			}
 			return true;
 		}
 
-		void LogIssue(const std::string& p_Message) const
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		void LogIssue(const ARGUMENTS&... p_Arguments) const
 		{
+			nv::string message = MakeLogMessage<FORMAT>(p_Arguments...);
+			WriteToSink(nv::LogLevel::Issue, message);
 			const std::scoped_lock lock(m_LogMutex);
-			m_LogIssues.push_back("[" + m_Name + "] " + p_Message);
+			m_LogIssues.push_back(std::move(message));
 			m_IsFunctional.store(false, std::memory_order_release);
 		}
 
-		void LogWarning(const std::string& p_Message) const
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		void LogWarning(const ARGUMENTS&... p_Arguments) const
 		{
+			nv::string message = MakeLogMessage<FORMAT>(p_Arguments...);
+			WriteToSink(nv::LogLevel::Warning, message);
 			const std::scoped_lock lock(m_LogMutex);
-			m_LogWarnings.push_back("[" + m_Name + "] " + p_Message);
+			m_LogWarnings.push_back(std::move(message));
+		}
+
+		void WriteToSink(nv::LogLevel p_Level, std::string_view p_Text) const
+		{
+			if (nv::log_sink* const sink = m_LogSink.load(std::memory_order_acquire)) sink->Write({ p_Level, nv::log_clock::now(), "fsm", p_Text });
+		}
+
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		nv::string MakeLogMessage(const ARGUMENTS&... p_Arguments) const
+		{
+			nv::string message = nv::string::Format<"[%^] ">(m_Name);
+			message.AppendFormat<FORMAT>(p_Arguments...);
+			return message;
 		}
 
 		// ================================================================================================================================
@@ -858,9 +946,13 @@ namespace core {
 		mutable std::once_flag m_FreezeOnce;
 
 		mutable std::mutex m_LogMutex;
-		mutable std::vector<std::string> m_LogIssues;
-		mutable std::vector<std::string> m_LogWarnings;
-		std::function<void(const std::string&)> m_LogsPrinter;
+		mutable std::vector<nv::string> m_LogIssues;
+		mutable std::vector<nv::string> m_LogWarnings;
+		std::atomic<nv::log_sink*> m_LogSink{ nullptr };
+
+		// Built by Freeze, see BuildLookups.
+		mutable bool m_HasEventTables = false;
+		mutable std::vector<bool> m_KnownEvents;
 
 		uint32_t m_GuardCount = 0;
 		uint32_t m_TimerCount = 0;
@@ -969,36 +1061,36 @@ namespace core {
 				return false;
 			}
 
-			const auto& state = m_Definition.m_States.find(m_CurrentState);
-			if (state == m_Definition.m_States.end())
+			if (m_CurrentStateData == nullptr)
 			{
-				LogIssue("[fsm::Invoke(EventsE, INFO_S)] Unknown state [" + std::to_string(toIntegral(m_CurrentState)) + "]");
+				LogIssue<"[fsm::Invoke(EventsE, INFO_S)] Unknown state [%^]">(toIntegral(m_CurrentState));
 				return false;
 			}
+			const fsm_state_data& state = *m_CurrentStateData;
 
-			const auto& event = state->second.Events.find(p_Event);
-			if (event == state->second.Events.end())
+			const auto* const event = m_Definition.FindEvent(state, p_Event);
+			if (event == nullptr)
 			{
-				if (m_Definition.m_Events.find(p_Event) == m_Definition.m_Events.end())
+				if (m_Definition.IsKnownEvent(p_Event) == false)
 				{
-					LogIssue("[fsm::Invoke(EVENTS_E, INFO_S)] Unknown event [" + std::to_string(toIntegral(p_Event)) + "]");
+					LogIssue<"[fsm::Invoke(EVENTS_E, INFO_S)] Unknown event [%^]">(toIntegral(p_Event));
 				}
 				return false;
 			}
 
-			if (ComputeGuardsState(p_Info, state->second.Id, event->second.Guards) == GUARD_STATE_E::OPENED)
+			if (ComputeGuardsState(p_Info, state.Id, event->Guards) == GUARD_STATE_E::OPENED)
 			{
-				for (const auto& action : event->second.Actions)
+				for (const auto& action : event->Actions)
 				{
-					RunAction(p_Info, state->second.Id, *action, "[fsm::Invoke(EVENTS_E, INFO_S)]");
+					RunAction(p_Info, state.Id, *action, "[fsm::Invoke(EVENTS_E, INFO_S)]");
 				}
 
 				const fsm_transition_data* transitionToPerform = nullptr;
 
 				if (m_IsFunctional == true) {
-					for (const auto& transition : event->second.Transitions)
+					for (const auto& transition : event->Transitions)
 					{
-						if (ComputeGuardsState(p_Info, state->second.Id, transition->Guards) == GUARD_STATE_E::OPENED)
+						if (ComputeGuardsState(p_Info, state.Id, transition->Guards) == GUARD_STATE_E::OPENED)
 						{
 							if (transitionToPerform == nullptr)
 							{
@@ -1006,8 +1098,8 @@ namespace core {
 							}
 							else
 							{
-								LogIssue("[fsm::Invoke(EVENTS_E, INFO_S)] Multiple transitions reached from the event [" + std::to_string(toIntegral(event->second.Id)) +
-									"]. First transition was [" + std::to_string(toIntegral(transitionToPerform->Id)) + "], refusing transition [" + std::to_string(toIntegral(transition->Id)) + "]");
+								LogIssue<"[fsm::Invoke(EVENTS_E, INFO_S)] Multiple transitions reached from the event [%^]. First transition was [%^], refusing transition [%^]">(
+									toIntegral(event->Id), toIntegral(transitionToPerform->Id), toIntegral(transition->Id));
 
 								break;
 							}
@@ -1017,7 +1109,7 @@ namespace core {
 
 				if (m_IsFunctional == true && transitionToPerform != nullptr)
 				{
-					PerformTransition(p_Info, *transitionToPerform, state->second);
+					PerformTransition(p_Info, *transitionToPerform, state);
 				}
 			}
 
@@ -1045,38 +1137,38 @@ namespace core {
 				return;
 			}
 
-			const auto& state = m_Definition.m_States.find(m_CurrentState);
-			if (state == m_Definition.m_States.end())
+			if (m_CurrentStateData == nullptr)
 			{
-				LogIssue("[fsm::CyclicRoutine()] Unknown state [" + std::to_string(toIntegral(m_CurrentState)) + "]");
+				LogIssue<"[fsm::CyclicRoutine()] Unknown state [%^]">(toIntegral(m_CurrentState));
 				return;
 			}
+			const fsm_state_data& state = *m_CurrentStateData;
 
-			for (const auto& action : state->second.PeriodicActions)
+			for (const auto& action : state.PeriodicActions)
 			{
-				RunAction(p_Info, state->second.Id, *action, "[fsm::CyclicRoutine()]");
+				RunAction(p_Info, state.Id, *action, "[fsm::CyclicRoutine()]");
 			}
 
 			const fsm_transition_data* transitionToPerform = nullptr;
 
-			for (const auto& timer : state->second.Timers)
+			for (const auto& timer : state.Timers)
 			{
 				if (ComputeTimerState(*timer) == TIMER_STATE_E::CONSUMED)
 				{
 					m_Timers[timer->Index].State = TIMER_STATE_E::ELAPSED;
 
-					if (ComputeGuardsState(p_Info, state->second.Id, timer->Guards) == GUARD_STATE_E::OPENED)
+					if (ComputeGuardsState(p_Info, state.Id, timer->Guards) == GUARD_STATE_E::OPENED)
 					{
 						if (transitionToPerform == nullptr)
 						{
 							for (const auto& action : timer->Actions)
 							{
-								RunAction(p_Info, state->second.Id, *action, "[fsm::CyclicRoutine()]");
+								RunAction(p_Info, state.Id, *action, "[fsm::CyclicRoutine()]");
 							}
 
 							for (const auto& transition : timer->Transitions)
 							{
-								if (ComputeGuardsState(p_Info, state->second.Id, transition->Guards) == GUARD_STATE_E::OPENED)
+								if (ComputeGuardsState(p_Info, state.Id, transition->Guards) == GUARD_STATE_E::OPENED)
 								{
 									if (transitionToPerform == nullptr)
 									{
@@ -1084,15 +1176,15 @@ namespace core {
 									}
 									else
 									{
-										LogIssue("[fsm::CyclicRoutine()] Multiple transitions reached from the timer [" + std::to_string(toIntegral(timer->Id)) +
-											"]. First transition was [" + std::to_string(toIntegral(transitionToPerform->Id)) + "], refusing transition [" + std::to_string(toIntegral(transition->Id)) + "]");
+										LogIssue<"[fsm::CyclicRoutine()] Multiple transitions reached from the timer [%^]. First transition was [%^], refusing transition [%^]">(
+											toIntegral(timer->Id), toIntegral(transitionToPerform->Id), toIntegral(transition->Id));
 									}
 								}
 							}
 						}
 						else
 						{
-							LogIssue("[fsm::CyclicRoutine()] Multiple transitions reached from different timers.");
+							LogIssue<"[fsm::CyclicRoutine()] Multiple transitions reached from different timers.">();
 						}
 					}
 				}
@@ -1102,9 +1194,9 @@ namespace core {
 			// Timers have priority over state transitions, so only check state transitions if no timer transition is selected
 			if (m_IsFunctional == true && transitionToPerform == nullptr)
 			{
-				for (const auto& transition : state->second.Transitions)
+				for (const auto& transition : state.Transitions)
 				{
-					if (ComputeGuardsState(p_Info, state->second.Id, transition->Guards) == GUARD_STATE_E::OPENED)
+					if (ComputeGuardsState(p_Info, state.Id, transition->Guards) == GUARD_STATE_E::OPENED)
 					{
 						if (transitionToPerform == nullptr)
 						{
@@ -1112,8 +1204,8 @@ namespace core {
 						}
 						else
 						{
-							LogIssue("[fsm::CyclicRoutine()] Multiple transitions reached from the state [" + std::to_string(toIntegral(state->second.Id)) + "]" +
-								". First transition was [" + std::to_string(toIntegral(transitionToPerform->Id)) + "], refusing transition [" + std::to_string(toIntegral(transition->Id)) + "]");
+							LogIssue<"[fsm::CyclicRoutine()] Multiple transitions reached from the state [%^]. First transition was [%^], refusing transition [%^]">(
+								toIntegral(state.Id), toIntegral(transitionToPerform->Id), toIntegral(transition->Id));
 						}
 					}
 				}
@@ -1121,7 +1213,7 @@ namespace core {
 
 			if (m_IsFunctional == true && transitionToPerform != nullptr)
 			{
-				PerformTransition(p_Info, *transitionToPerform, state->second);
+				PerformTransition(p_Info, *transitionToPerform, state);
 			}
 		}
 
@@ -1130,7 +1222,7 @@ namespace core {
 
 			if (m_GraphOutputPath.empty() == true)
 			{
-				LogWarning("[fsm::GenerateGraph()] Output path is empty.");
+				LogWarning<"[fsm::GenerateGraph()] Output path is empty.">();
 				return;
 			}
 
@@ -1139,7 +1231,7 @@ namespace core {
 				std::filesystem::create_directories(m_GraphOutputPath);
 			}
 
-			std::ofstream outputFilePath(m_GraphOutputPath / (m_Definition.m_Name + "_" + std::to_string(m_InstanceId) + ".dot"));
+			std::ofstream outputFilePath(m_GraphOutputPath / nv::string::Format<"%^_%^.dot">(m_Definition.m_Name, m_InstanceId).View());
 			if (outputFilePath.is_open() == true)
 			{
 				// Use the graph generator function to generate the graph representation of the FSM and write it to the output file
@@ -1186,15 +1278,15 @@ namespace core {
 					p_Action.Fct(m_Context, p_Info, p_State, p_Action.Id);
 				}
 				catch (const std::exception& e) {
-					LogIssue(std::string(p_Caller) + " Exception caught during action execution: " + std::string(e.what()));
+					LogIssue<"%^ Exception caught during action execution: %^">(p_Caller, e.what());
 				}
 				catch (...) {
-					LogIssue(std::string(p_Caller) + " Unknown exception caught during action execution.");
+					LogIssue<"%^ Unknown exception caught during action execution.">(p_Caller);
 				}
 			}
 		}
 
-		GUARD_STATE_E ComputeGuardsState(const INFO_S& p_Info, const STATES_E p_State, const std::list<fsm_guard_data*>& p_Guards)
+		GUARD_STATE_E ComputeGuardsState(const INFO_S& p_Info, const STATES_E p_State, const std::vector<fsm_guard_data*>& p_Guards)
 		{
 			GUARD_STATE_E guardState = GUARD_STATE_E::OPENED;
 			for (const auto& guard : p_Guards)
@@ -1205,11 +1297,11 @@ namespace core {
 				}
 				catch (const std::exception& e) {
 					result = GUARD_STATE_E::CLOSED;
-					LogIssue("[fsm::ComputeGuardsState(INFO_S, STATES_E, fsm_state_data)] Exception caught during action execution: " + std::string(e.what()));
+					LogIssue<"[fsm::ComputeGuardsState(INFO_S, STATES_E, fsm_state_data)] Exception caught during action execution: %^">(e.what());
 				}
 				catch (...) {
 					result = GUARD_STATE_E::CLOSED;
-					LogIssue("[fsm::ComputeGuardsState(INFO_S, STATES_E, fsm_state_data)] Unknown exception caught during action execution.");
+					LogIssue<"[fsm::ComputeGuardsState(INFO_S, STATES_E, fsm_state_data)] Unknown exception caught during action execution.">();
 				}
 
 				if (result == GUARD_STATE_E::CLOSED)
@@ -1248,6 +1340,7 @@ namespace core {
 			}
 
 			m_CurrentState = p_CurrentState.Id;
+			m_CurrentStateData = &p_CurrentState;
 		}
 
 		void PerformTransition(const INFO_S& p_Info, const fsm_transition_data& p_Transition, const fsm_state_data& p_CurrentState)
@@ -1256,10 +1349,10 @@ namespace core {
 				return;
 			}
 
-			const auto& newState = m_Definition.m_States.find(p_Transition.State);
-			if (newState == m_Definition.m_States.end())
+			const fsm_state_data* const newState = p_Transition.Target;
+			if (newState == nullptr)
 			{
-				LogIssue("[fsm::PerformTransition(INFO_S, fsm_transition_data, fsm_state_data)] Couldn't find the state " + std::to_string(toIntegral(p_Transition.State)));
+				LogIssue<"[fsm::PerformTransition(INFO_S, fsm_transition_data, fsm_state_data)] Couldn't find the state %^">(toIntegral(p_Transition.State));
 			}
 			else
 			{
@@ -1281,7 +1374,7 @@ namespace core {
 					return;
 				}
 
-				EnterState(p_Info, newState->second);
+				EnterState(p_Info, *newState);
 			}
 		}
 
@@ -1363,7 +1456,7 @@ namespace core {
 		{
 			if (m_ProcessingThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
 			{
-				LogIssue(std::string(p_Caller) + " Called from an action: actions must not drive the fsm, use guarded transitions instead");
+				LogIssue<"%^ Called from an action: actions must not drive the fsm, use guarded transitions instead">(p_Caller);
 				return false;
 			}
 			m_Lock.lock();
@@ -1373,20 +1466,33 @@ namespace core {
 				m_Definition.Freeze();
 				m_Timers.resize(m_Definition.m_TimerCount);
 				m_GuardStates.resize(m_Definition.m_GuardCount, GUARD_STATE_E::CLOSED);
+				m_CurrentStateData = m_Definition.FindState(m_CurrentState);
 				m_IsPrepared = true;
 			}
 			return true;
 		}
 
-		void LogIssue(const std::string& p_Message)
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		void LogIssue(const ARGUMENTS&... p_Arguments)
 		{
-			m_LogIssues.push_back("[" + m_Definition.m_Name + " #" + std::to_string(m_InstanceId) + "] " + p_Message);
+			m_LogIssues.push_back(MakeLogMessage<FORMAT>(p_Arguments...));
+			m_Definition.WriteToSink(nv::LogLevel::Issue, m_LogIssues.back());
 			m_IsFunctional = false;
 		}
 
-		void LogWarning(const std::string& p_Message)
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		void LogWarning(const ARGUMENTS&... p_Arguments)
 		{
-			m_LogWarnings.push_back("[" + m_Definition.m_Name + " #" + std::to_string(m_InstanceId) + "] " + p_Message);
+			m_LogWarnings.push_back(MakeLogMessage<FORMAT>(p_Arguments...));
+			m_Definition.WriteToSink(nv::LogLevel::Warning, m_LogWarnings.back());
+		}
+
+		template<nv::FormatLiteral FORMAT, typename... ARGUMENTS>
+		nv::string MakeLogMessage(const ARGUMENTS&... p_Arguments) const
+		{
+			nv::string message = nv::string::Format<"[%^ #%^] ">(m_Definition.m_Name, m_InstanceId);
+			message.AppendFormat<FORMAT>(p_Arguments...);
+			return message;
 		}
 
 		// ================================================================================================================================
@@ -1395,6 +1501,8 @@ namespace core {
 		CONTEXT_S& m_Context;
 		const uint32_t m_InstanceId;
 		STATES_E m_CurrentState;
+		// m_CurrentState's data in the definition, null when the state is unknown.
+		const fsm_state_data* m_CurrentStateData = nullptr;
 		bool m_IsFunctional = true;
 		bool m_IsPrepared = false;
 
@@ -1405,8 +1513,8 @@ namespace core {
 		std::vector<timer_runtime> m_Timers;
 		std::vector<GUARD_STATE_E> m_GuardStates;
 
-		std::vector<std::string> m_LogIssues;
-		std::vector<std::string> m_LogWarnings;
+		std::vector<nv::string> m_LogIssues;
+		std::vector<nv::string> m_LogWarnings;
 
 		std::filesystem::path m_GraphOutputPath;
 		FsmGraphFct<CONTEXT_S, INFO_S, STATES_E, EVENTS_E, TIMERS_E, TRANSITIONS_E, GUARDS_E, ACTIONS_E, LOCK_T>* m_GraphGeneratorFct;

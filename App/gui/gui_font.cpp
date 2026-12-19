@@ -349,9 +349,8 @@ static void Accumulate(std::vector<float>& cells, int32_t width, int32_t height,
 }
 
 const glyph& font::Glyph(uint32_t codepoint) {
-	const auto found = m_Glyphs.find(codepoint);
-	if (found != m_Glyphs.end()) return found->second;
-	glyph& made = m_Glyphs[codepoint];
+	if (const glyph* found = m_Glyphs.Find(codepoint)) return *found;
+	glyph& made = *m_Glyphs.Add(codepoint);
 	uint32_t glyphIndex = m_File->GlyphIndex(codepoint);
 	if (glyphIndex == 0 && codepoint != 0xFFFD && codepoint >= 0x20) glyphIndex = m_File->GlyphIndex(0xFFFD);
 	made.Advance = m_File->Advance(glyphIndex) * m_Scale;

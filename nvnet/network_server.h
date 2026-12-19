@@ -96,6 +96,9 @@ struct server_config {
 	// UDP datagrams of one session waiting for a worker to open them; more are dropped, as by a full socket buffer, and
 	// counted in Stats().DatagramsDropped. TCP packets wait without a limit but the pool's.
 	uint32_t ReceiveQueueSize = 2048;
+	// Where the sessions' state machine reports its issues and warnings, programming errors that stop a session; none when
+	// null. Must outlive the server.
+	nv::log_sink* LogSink = nullptr;
 
 	static constexpr uint32_t MaxSessionsLimit = 1u << 24;
 

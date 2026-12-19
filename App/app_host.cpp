@@ -45,6 +45,7 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	if (config.IsTcp) serverConfig.TcpAddress = address;
 	serverConfig.Workers.Threads = config.Workers;
 	serverConfig.MaxSessions = config.MaxClients;
+	serverConfig.LogSink = &m_LogSink;
 	m_Config = config;
 	m_Server = std::make_unique<net::server>(*this, identity, serverConfig);
 	if (!m_Server->Start()) {
