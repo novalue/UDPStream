@@ -106,7 +106,12 @@ private:
 	void BuildColumns();
 	void ClearData();
 	void CopyEvents();
-	void Note(std::string text);
+	// Writes to the log what the application itself did, and shows it at once.
+	template <nv::FormatLiteral FormatText, class... Arguments>
+	void Note(nv::LogLevel level, const Arguments&... arguments) {
+		m_Notes.Write<FormatText>(level, arguments...);
+		CopyEvents();
+	}
 	float RangeSeconds() const noexcept;
 	// What the widgets asked during a frame, done once it is drawn: true when anything was.
 	bool ApplyRequests();
@@ -150,6 +155,7 @@ private:
 	int32_t Paragraph(int32_t x, int32_t y, int32_t w, std::string_view text, color value, font& face);
 
 	app::event_log m_Log;
+	nv::logger m_Notes{ "app", &m_Log };
 	settings m_Settings;
 	app_mode m_Mode = app_mode::START;
 	bool m_IsStartRequested = false;
@@ -186,7 +192,8 @@ private:
 
 	struct log_line {
 		uint64_t TimeUs = 0;
-		std::string Text;
+		nv::LogLevel Level = nv::LogLevel::Info;
+		nv::string Text;
 	};
 	std::deque<log_line> m_Lines;
 	uint64_t m_LastEvent = 0;

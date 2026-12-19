@@ -177,7 +177,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 		if (isKnown) {
 			if (m_Ui.Button(content.Row(m_Ui.ControlHeight()), "Forget this server's identity", button_style::NORMAL)) {
 				m_KnownHosts.Forget(name);
-				Note("forgot the identity of " + name);
+				Note<"forgot the identity of %^">(nv::LogLevel::Info, name);
 			}
 			if (m_Ui.IsHovered({ content.X, content.Y - m_Ui.ControlHeight() - content.Gap, content.W, m_Ui.ControlHeight() })) {
 				m_Ui.Tooltip("The server's identity is taken at the first contact and required from then on.\n"

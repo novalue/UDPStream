@@ -22,7 +22,7 @@ struct local_config {
 
 class local_node {
 public:
-	explicit local_node(event_log& log) : Host(log), Join(log) {}
+	explicit local_node(nv::log_sink& log) : Host(log), Join(log) {}
 	~local_node() { Stop(); }
 
 	bool Start(const local_config& config, const net::crypto::identity_key& identity, std::string& error);

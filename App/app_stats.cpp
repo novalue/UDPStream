@@ -117,9 +117,9 @@ sample Average(const std::vector<sample>& samples, size_t count) {
 	return result;
 }
 
-void event_log::Add(std::string text) {
+void event_log::Write(const nv::log_entry& entry) {
 	std::scoped_lock lock(m_Lock);
-	m_Events.push_back({ m_Next++, net::NowUs(), std::move(text) });
+	m_Events.push_back({ m_Next++, net::NowUs(), entry.Level, nv::string(entry.Text) });
 	if (m_Events.size() > MaxEvents) m_Events.pop_front();
 }
 

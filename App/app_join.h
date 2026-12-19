@@ -76,7 +76,7 @@ struct join_histograms {
 
 class joiner final : public net::client_handler {
 public:
-	explicit joiner(event_log& log) : m_Log(log) {}
+	explicit joiner(nv::log_sink& log) : m_Log("client", &log) {}
 	~joiner();
 
 	joiner(const joiner&) = delete;
@@ -105,7 +105,7 @@ private:
 	void TakeSample(uint64_t nowUs);
 	void SetState(join_state state);
 
-	event_log& m_Log;
+	nv::logger m_Log;
 	join_config m_Config;
 	std::string m_ServerName;
 	std::thread m_Thread;

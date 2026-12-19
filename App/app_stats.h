@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "network_session.h"
+#include "Tools/type_log.h"
+#include "Tools/type_string.h"
 
 namespace app {
 
@@ -129,19 +131,21 @@ double Percentile(std::vector<uint64_t>& values, double fraction);
 // clock as last known.
 sample Average(const std::vector<sample>& samples, size_t count);
 
-// What happened, for a person to read: the last MaxEvents lines. Thread-safe.
-class event_log {
+// What happened, for a person to read: the last MaxEvents entries of the loggers writing to it. Thread-safe.
+class event_log final : public nv::log_sink {
 public:
 	static constexpr size_t MaxEvents = 1000;
 
 	struct event {
 		// Counted from 1, never reused: a reader asks for those after the last it saw.
 		uint64_t Number = 0;
+		// net::NowUs when written.
 		uint64_t TimeUs = 0;
-		std::string Text;
+		nv::LogLevel Level = nv::LogLevel::Info;
+		nv::string Text;
 	};
 
-	void Add(std::string text);
+	void Write(const nv::log_entry& entry) override;
 	// Appends the events numbered after `after`; returns the last number given, or `after` when none.
 	uint64_t CopySince(uint64_t after, std::vector<event>& output) const;
 

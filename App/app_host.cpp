@@ -61,10 +61,8 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	m_IsStopping = false;
 	m_Sampler = std::thread([this] { RunSampler(); });
 
-	std::string text = "server started:";
-	if (config.IsUdp) text += " UDP " + m_Server->UdpAddress().ToString();
-	if (config.IsTcp) text += " TCP " + m_Server->TcpAddress().ToString();
-	m_Log.Add(std::move(text));
+	m_Log.Info<"server started:%^%^">(config.IsUdp ? nv::string::Format<" UDP %^">(m_Server->UdpAddress().ToString()) : nv::string(),
+		config.IsTcp ? nv::string::Format<" TCP %^">(m_Server->TcpAddress().ToString()) : nv::string());
 	return true;
 }
 
@@ -82,7 +80,7 @@ void host::Stop() {
 		std::scoped_lock lock(m_Lock);
 		m_Peers.Clear();
 	}
-	m_Log.Add("server stopped");
+	m_Log.Info<"server stopped">();
 }
 
 net::endpoint host::UdpAddress() const noexcept {
@@ -148,7 +146,7 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 	const char* transport = request.Transport == net::transport_type::UDP ? "UDP" : "TCP";
 
 	if (!m_Config.Password.empty() && !SameText(password, m_Config.Password)) {
-		m_Log.Add(shownName + " (" + request.Address.ToString() + ", " + transport + ") refused: wrong password");
+		m_Log.Warning<"%^ (%^, %^) refused: wrong password">(shownName, request.Address.ToString(), transport);
 		owner.Reject(clientId, net::close_reason::AUTH_REJECTED);
 		return;
 	}
@@ -164,17 +162,20 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 }
 
 void host::OnConnected(net::server&, uint32_t clientId) {
-	std::string text;
+	std::string name;
+	net::endpoint address;
+	net::transport_type transport = net::transport_type::UDP;
 	{
 		std::scoped_lock lock(m_Lock);
 		peer* found = m_Peers.Find(clientId);
 		if (found == nullptr) return;
 		found->IsConnected = true;
 		found->Info.ConnectedUs = net::NowUs();
-		const peer_info& info = found->Info;
-		text = info.Name + " joined from " + info.Address.ToString() + (info.Transport == net::transport_type::UDP ? " over UDP" : " over TCP");
+		name = found->Info.Name;
+		address = found->Info.Address;
+		transport = found->Info.Transport;
 	}
-	m_Log.Add(std::move(text));
+	m_Log.Info<"%^ joined from %^ over %^">(name, address.ToString(), transport == net::transport_type::UDP ? "UDP" : "TCP");
 }
 
 void host::OnMessage(net::server& owner, uint32_t clientId, net::message& received) {
@@ -183,15 +184,17 @@ void host::OnMessage(net::server& owner, uint32_t clientId, net::message& receiv
 }
 
 void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason reason) {
-	std::string text;
+	std::string name;
+	bool wasConnected = false;
 	{
 		std::scoped_lock lock(m_Lock);
-		const peer* found = m_Peers.Find(clientId);
+		peer* found = m_Peers.Find(clientId);
 		if (found == nullptr) return;
-		if (found->IsConnected) text = found->Info.Name + " left: " + std::string(net::NameOf(reason));
+		wasConnected = found->IsConnected;
+		if (wasConnected) name = std::move(found->Info.Name);
 		m_Peers.Remove(clientId);
 	}
-	if (!text.empty()) m_Log.Add(std::move(text));
+	if (wasConnected) m_Log.Info<"%^ left: %^">(name, net::NameOf(reason));
 }
 
 void host::RunSampler() {

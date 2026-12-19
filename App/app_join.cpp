@@ -107,7 +107,7 @@ void joiner::Run() {
 	const std::string& server = m_ServerName;
 
 	auto fail = [this](std::string_view error) {
-		m_Log.Add(std::string(error));
+		m_Log.WriteText(nv::LogLevel::Issue, error);
 		std::scoped_lock lock(m_Lock);
 		m_Status.State = join_state::DISCONNECTED;
 		m_Status.Error = error;
@@ -145,8 +145,8 @@ void joiner::Run() {
 		return fail("cannot join " + server + ": invalid configuration");
 	}
 	const std::string via = address.ToString() == server ? std::string() : " at " + address.ToString();
-	m_Log.Add("joining " + server + via + (m_Config.Transport == net::transport_type::UDP ? " over UDP" : " over TCP")
-		+ (isFirstContact ? ", trusting the identity it shows" : ""));
+	m_Log.Info<"joining %^%^ over %^%^">(server, via, m_Config.Transport == net::transport_type::UDP ? "UDP" : "TCP",
+		isFirstContact ? ", trusting the identity it shows" : "");
 
 	while (!m_IsStopping) {
 		const bool isSending = m_Traffic.IsEnabled && m_Client->State() == net::client_state::CONNECTED;
@@ -168,7 +168,7 @@ void joiner::Run() {
 
 	const bool wasJoined = m_Client->State() != net::client_state::DISCONNECTED;
 	m_Client.reset();
-	if (wasJoined) m_Log.Add("left " + server);
+	if (wasJoined) m_Log.Info<"left %^">(server);
 	std::scoped_lock lock(m_Lock);
 	if (m_Status.State != join_state::DISCONNECTED) {
 		m_Status.State = join_state::DISCONNECTED;
@@ -236,11 +236,10 @@ void joiner::OnConnected(net::client& owner, uint32_t clientId) {
 		m_Status.Error.clear();
 	}
 	if (isFirstContact && !m_Config.Host.empty() && m_Config.Hosts != nullptr) {
-		if (m_Config.Hosts->Remember(server, identity)) m_Log.Add("first contact with " + server + ": its identity " + Fingerprint(identity) + " is remembered");
-		else m_Log.Add("first contact with " + server + ": its identity " + Fingerprint(identity) + " could not be saved to " + m_Config.Hosts->File().string());
+		if (m_Config.Hosts->Remember(server, identity)) m_Log.Info<"first contact with %^: its identity %^ is remembered">(server, Fingerprint(identity));
+		else m_Log.Warning<"first contact with %^: its identity %^ could not be saved to %^">(server, Fingerprint(identity), m_Config.Hosts->File().string());
 	}
-	m_Log.Add(std::string(nv::string::Format<"%^ %^ as client %^, server identity %^">(m_HasJoined ? "joined again" : "joined", server, clientId,
-		Fingerprint(identity)).View()));
+	m_Log.Info<"%^ %^ as client %^, server identity %^">(m_HasJoined ? "joined again" : "joined", server, clientId, Fingerprint(identity));
 	m_HasJoined = true;
 }
 
@@ -252,7 +251,7 @@ void joiner::OnDisconnected(net::client& owner, net::close_reason reason, bool i
 	const std::string& server = m_ServerName;
 	if (isReconnecting) {
 		SetState(join_state::RECONNECTING);
-		m_Log.Add("session with " + server + " lost (" + std::string(net::NameOf(reason)) + "): joining again");
+		m_Log.Warning<"session with %^ lost (%^): joining again">(server, net::NameOf(reason));
 		return;
 	}
 
@@ -264,7 +263,7 @@ void joiner::OnDisconnected(net::client& owner, net::close_reason reason, bool i
 	else if (reason == net::close_reason::AUTH_REJECTED) error = server + " refused to let in: wrong password?";
 	else if (reason == net::close_reason::UNREACHABLE) error = server + " does not answer";
 	else if (reason != net::close_reason::LEAVING) error = "left " + server + ": " + std::string(net::NameOf(reason));
-	if (!error.empty()) m_Log.Add(error);
+	if (!error.empty()) m_Log.WriteText(nv::LogLevel::Issue, error);
 
 	std::scoped_lock lock(m_Lock);
 	m_Status.State = join_state::DISCONNECTED;

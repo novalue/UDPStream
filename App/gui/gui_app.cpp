@@ -256,7 +256,7 @@ void application::Start() {
 	}
 	if (!isStarted) {
 		m_Error = error;
-		Note("could not start: " + error);
+		Note<"could not start: %^">(nv::LogLevel::Issue, error);
 		Stop();
 	}
 	m_LastFetchUs = 0;
@@ -286,7 +286,7 @@ bool application::StartLocal(std::string& error) {
 	config.Traffic = m_Traffic;
 	std::string warning;
 	const net::crypto::identity_key identity = LoadServerIdentity(warning);
-	if (!warning.empty()) Note("warning: " + warning);
+	if (!warning.empty()) Note<"warning: %^">(nv::LogLevel::Warning, warning);
 	m_Local = std::make_unique<app::local_node>(m_Log);
 	if (!m_Local->Start(config, identity, error)) {
 		m_Local.reset();
@@ -312,13 +312,13 @@ bool application::StartServer(std::string& error) {
 	config.Password = form.Password;
 	std::string warning;
 	const net::crypto::identity_key identity = LoadServerIdentity(warning);
-	if (!warning.empty()) Note("warning: " + warning);
+	if (!warning.empty()) Note<"warning: %^">(nv::LogLevel::Warning, warning);
 	m_Host = std::make_unique<app::host>(m_Log);
 	if (!m_Host->Start(config, identity, error)) {
 		m_Host.reset();
 		return false;
 	}
-	Note("server identity " + app::Fingerprint(m_Host->IdentityKey()));
+	Note<"server identity %^">(nv::LogLevel::Info, app::Fingerprint(m_Host->IdentityKey()));
 	return true;
 }
 
@@ -372,7 +372,7 @@ bool application::StartProxy(std::string& error) {
 		m_Proxy.reset();
 		return false;
 	}
-	Note("proxy on " + m_Proxy->Address().ToString() + " to " + config.Server.ToString());
+	Note<"proxy on %^ to %^">(nv::LogLevel::Info, m_Proxy->Address().ToString(), config.Server.ToString());
 	return true;
 }
 
@@ -383,20 +383,15 @@ void application::Stop() {
 	m_Join.reset();
 	m_Host.reset();
 	m_Proxy.reset();
-	if (wasProxy) Note("proxy stopped");
+	if (wasProxy) Note<"proxy stopped">(nv::LogLevel::Info);
 	m_IsTrafficPending = false;
-	CopyEvents();
-}
-
-void application::Note(std::string text) {
-	m_Log.Add(std::move(text));
 	CopyEvents();
 }
 
 void application::CopyEvents() {
 	std::vector<app::event_log::event> events;
 	m_LastEvent = m_Log.CopySince(m_LastEvent, events);
-	for (app::event_log::event& each : events) m_Lines.push_back({ each.TimeUs, std::move(each.Text) });
+	for (app::event_log::event& each : events) m_Lines.push_back({ each.TimeUs, each.Level, std::move(each.Text) });
 	while (m_Lines.size() > 5000) m_Lines.pop_front();
 }
 

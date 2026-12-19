@@ -365,9 +365,8 @@ void application::LogView(const rect& area) {
 		const log_line& line = m_Lines[static_cast<size_t>(index)];
 		const float lineY = static_cast<float>(top + index * lineHeight);
 		m_Canvas.Text(face, static_cast<float>(content.X), lineY, FormatClock(wallOf(line.TimeUs)), colors.TextDim);
-		const bool isBad = line.Text.find("error") != std::string::npos || line.Text.find("could not") != std::string::npos
-			|| line.Text.find("refused") != std::string::npos || line.Text.find("mismatch") != std::string::npos;
-		m_Canvas.Text(face, static_cast<float>(content.X) + timeWidth, lineY, line.Text, isBad ? colors.Bad : colors.Text);
+		const color textColor = line.Level == nv::LogLevel::Issue ? colors.Bad : line.Level == nv::LogLevel::Warning ? colors.Warning : colors.Text;
+		m_Canvas.Text(face, static_cast<float>(content.X) + timeWidth, lineY, line.Text, textColor);
 	}
 	m_Ui.EndScroll(total);
 	m_IsLogPinned = m_Ui.State(id) >= maximum - 1;
