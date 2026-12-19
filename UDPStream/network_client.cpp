@@ -24,13 +24,14 @@ static constexpr uint64_t MaxHandshakeResendUs = 1'000'000;
 static constexpr uint64_t FirstReconnectDelayUs = 250'000;
 static constexpr uint64_t MaxReconnectDelayUs = 5'000'000;
 
-enum class client_event_type : uint8_t { CONNECTED, MESSAGE, DISCONNECTED };
+enum class client_event_type : uint8_t { CONNECTED, MESSAGE, DISCONNECTED, RATE_CHANGED };
 
 struct client_event {
 	client_event_type Type = client_event_type::MESSAGE;
 	close_reason Reason = close_reason::NONE;
 	bool IsReconnecting = false;
 	uint32_t ClientId = 0;
+	uint64_t Rate = 0;
 	message Data;
 };
 
@@ -188,6 +189,12 @@ struct client_core final : io_handler, link_host {
 	void DeliverMessage(session_link&, message& received) override { PushMessage(received); }
 	// Only the server hands out Signatures.
 	uint32_t NextSignature() override { return 0; }
+	void OnRateChanged(session_link&, uint64_t bytesPerSecond) override {
+		client_event event;
+		event.Type = client_event_type::RATE_CHANGED;
+		event.Rate = bytesPerSecond;
+		Push(std::move(event));
+	}
 
 	// --- io_handler, on the I/O thread ---
 
@@ -261,6 +268,7 @@ uint32_t client_core::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {
 			case client_event_type::CONNECTED: Handler.OnConnected(Owner, event.ClientId); break;
 			case client_event_type::MESSAGE: Handler.OnMessage(Owner, event.Data); break;
 			case client_event_type::DISCONNECTED: Handler.OnDisconnected(Owner, event.Reason, event.IsReconnecting); break;
+			case client_event_type::RATE_CHANGED: Handler.OnRateChanged(Owner, event.Rate); break;
 		}
 		++calls;
 	}

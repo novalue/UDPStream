@@ -18,6 +18,14 @@
 // never acknowledged or resent, packet numbers only have to grow (the sender may drop stale AUDIO and VIDEO before
 // writing them), each COMMAND must be the next one, and the session never moves to another address.
 //
+// Congestion control (UDP): each side reports which packets arrived and when (FEEDBACK), and the other estimates from
+// the reports the rate the path takes (network_congestion.h): TargetRate, told to link_host::OnRateChanged when it
+// moves by an eighth. Paced (session_config::IsPaced), the link sends no faster: what Send and SendReliable cannot send
+// at once waits in queues, by priority AUDIO, COMMANDs resent, COMMANDs, VIDEO, RAW, released by the next calls (Send,
+// SendReliable, FlushAck, Tick). AUDIO and VIDEO waiting too long, or pushed out by newer ones, are dropped before they
+// start; RAW is refused when the queue is full. Frames of the link itself (heartbeats, acknowledgements, reports,
+// handshake answers, DISCONNECT, PROBE, echo) never wait.
+//
 // net::server_session: a session on the server, a session_link plus its lifecycle (authentication, connection,
 // address migration, close) on a core::fsm_instance. All the sessions of a server share one definition, made by
 // server_session::MakeDefinition.
@@ -30,6 +38,7 @@
 #include <span>
 #include <vector>
 
+#include "network_congestion.h"
 #include "network_crypto.h"
 #include "network_endpoint.h"
 #include "network_message.h"
@@ -91,12 +100,25 @@ struct session_config {
 	uint32_t QueueSize = 512;
 	// Round-trip time assumed until the first measurement.
 	uint32_t InitialRttMs = 100;
+	// UDP congestion control, in bytes per second of datagrams: the rate a session starts at, and the bounds it stays in.
+	uint32_t InitialSendRate = 1 << 20;
+	uint32_t MinSendRate = 32 << 10;
+	uint32_t MaxSendRate = UINT32_MAX;
+	// UDP: send no faster than the rate, messages waiting in queues. False sends at once, the rate being only estimated.
+	bool IsPaced = true;
+	// Paced: AUDIO and VIDEO waiting longer are dropped before they start.
+	uint32_t MaxQueueDelayMs = 200;
+	// Paced: bytes of AUDIO, VIDEO and RAW waiting. Beyond, the oldest VIDEO then AUDIO not started make room for new
+	// AUDIO and VIDEO, and Send refuses what still does not fit.
+	uint32_t MaxQueuedBytes = 4 << 20;
 
 	constexpr bool IsValid() const noexcept {
 		return HeartbeatMs > 0 && IdleTimeoutMs > HeartbeatMs && HandshakeTimeoutMs > 0 && AuthTimeoutMs > 0
 			&& MaxMessageSize > 0 && MaxMessageSize <= MaxMessageLimit
 			&& MaxReliableMessageSize > 0 && MaxReliableMessageSize <= MaxReliableMessageLimit && MaxReliableMessageSize <= MaxMessageSize
-			&& ReliableTimeoutMs > 0 && QueueSize > 0 && InitialRttMs > 0;
+			&& ReliableTimeoutMs > 0 && QueueSize > 0 && InitialRttMs > 0
+			&& MinSendRate > 0 && MinSendRate <= InitialSendRate && InitialSendRate <= MaxSendRate
+			&& MaxQueueDelayMs > 0 && MaxQueuedBytes > 0;
 	}
 };
 
@@ -158,6 +180,18 @@ struct link_stats {
 	uint64_t DuplicatesDropped = 0;
 	// Round-trip time measured through an ECHO_REQUEST.
 	uint64_t LastEchoRttUs = 0;
+	// UDP: packets the peer reported received, and missing.
+	uint64_t PacketsAcked = 0;
+	uint64_t PacketsLost = 0;
+	// Paced: AUDIO and VIDEO dropped from the queue (too old, or pushed out by newer), and messages Send or SendReliable
+	// refused (queue full, ReliableWindow reached, pool full).
+	uint64_t MessagesExpired = 0;
+	uint64_t SendsRefused = 0;
+	// Now, in bytes per second over UDP: the rate allowed, and what the peer reported receiving.
+	uint64_t TargetRate = 0;
+	uint64_t AckedRate = 0;
+	// Now: bytes of AUDIO, VIDEO and RAW waiting to be sent.
+	uint64_t QueuedBytes = 0;
 };
 
 class session_link;
@@ -174,6 +208,8 @@ public:
 	virtual void DeliverMessage(session_link& link, message& received) = 0;
 	// An unpredictable, non-zero value, for the Signatures the server hands out.
 	virtual uint32_t NextSignature() = 0;
+	// UDP: TargetRate moved by an eighth or more since last told (or since Open).
+	virtual void OnRateChanged(session_link& link, uint64_t bytesPerSecond) { (void)link; (void)bytesPerSecond; }
 
 protected:
 	~link_host() = default;
@@ -224,6 +260,42 @@ namespace detail {
 		std::vector<SLOT_T> m_Slots;
 	};
 
+	// A queue on a ring that doubles when full.
+	template <typename VALUE_T>
+	class fifo {
+	public:
+		bool IsEmpty() const noexcept { return m_Count == 0; }
+		uint32_t Size() const noexcept { return m_Count; }
+		VALUE_T& operator[](uint32_t index) noexcept { return m_Items[(m_Head + index) & (m_Items.size() - 1)]; }
+		VALUE_T& Front() noexcept { return m_Items[m_Head]; }
+
+		void Push(VALUE_T&& value) {
+			if (m_Count == m_Items.size()) {
+				std::vector<VALUE_T> items((std::max)(m_Items.size() * 2, size_t{ 8 }));
+				for (uint32_t index = 0; index < m_Count; ++index) items[index] = std::move((*this)[index]);
+				m_Items = std::move(items);
+				m_Head = 0;
+			}
+			m_Items[(m_Head + m_Count) & (m_Items.size() - 1)] = std::move(value);
+			++m_Count;
+		}
+		// Removes the item at index, the ones before it moving up.
+		void Remove(uint32_t index) {
+			for (; index > 0; --index) (*this)[index] = std::move((*this)[index - 1]);
+			m_Items[m_Head] = VALUE_T{};
+			m_Head = (m_Head + 1) & (static_cast<uint32_t>(m_Items.size()) - 1);
+			--m_Count;
+		}
+		void Clear() {
+			while (m_Count != 0) Remove(0);
+		}
+
+	private:
+		std::vector<VALUE_T> m_Items;
+		uint32_t m_Head = 0;
+		uint32_t m_Count = 0;
+	};
+
 	static_assert(std::has_single_bit(ReliableWindow));
 	static_assert(std::has_single_bit(PacketReplayWindow) && PacketReplayWindow >= 64);
 }
@@ -243,8 +315,9 @@ public:
 	// application since Open.
 	void Restart(uint64_t nowUs) noexcept;
 
-	// AUDIO, VIDEO or RAW, cut into fragments when larger than MaxFragmentPayload. False for another type, or a message
-	// above MaxMessageSize. isFlushed false leaves the last packet to fill for the next messages: see Flush.
+	// AUDIO, VIDEO or RAW, cut into fragments when larger than MaxFragmentPayload. False for another type, a message above
+	// MaxMessageSize, or (paced) one that does not fit the queue. isFlushed false leaves the last packet to fill for the
+	// next messages: see Flush.
 	bool Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true);
 	// A COMMAND, delivered in order. Over UDP it is kept and resent until acknowledged: false when ReliableWindow COMMANDs
 	// are in flight or the pool has no room to keep it. Over TCP it is sent once and not kept. False above
@@ -283,9 +356,9 @@ public:
 	// Resends, heartbeats, delayed acknowledgements and reassembly timeouts, then FlushAck: call it often (every few
 	// milliseconds).
 	void Tick(uint64_t nowUs);
-	// Flush, or else an empty packet when acknowledgements are owed for COMMANDs received. The owner calls it after each
-	// batch of datagrams: waiting for the next Tick would delay them by its period, or more where timers are coarse, and
-	// the peer would resend.
+	// Releases what the pacer now allows, then Flush, or else an empty packet when acknowledgements are owed for COMMANDs
+	// received; a FEEDBACK report goes along when due. The owner calls it after each batch of datagrams: waiting for the
+	// next Tick would delay them by its period, or more where timers are coarse, and the peer would resend.
 	void FlushAck(uint64_t nowUs);
 	bool IsAckPending() const noexcept { return m_IsAckPending; }
 	// Frames wait in the packet being filled.
@@ -303,6 +376,12 @@ public:
 	close_reason PeerCloseReason() const noexcept { return m_PeerCloseReason; }
 	uint64_t ProbeNonce() const noexcept { return m_ProbeNonce; }
 	const link_stats& Stats() const noexcept { return m_Stats; }
+	// UDP: the rate the path takes, in bytes per second of datagrams. 0 over TCP, whose connection paces itself.
+	uint64_t TargetRate() const noexcept { return m_Transport == transport_type::UDP ? m_Congestion.TargetRate() : 0; }
+	const congestion_controller& Congestion() const noexcept { return m_Congestion; }
+	bool IsPaced() const noexcept { return m_Transport == transport_type::UDP && m_Config.IsPaced; }
+	// Messages waiting for the pacer.
+	bool HasQueued() const noexcept { return m_QueuedCount != 0; }
 
 	bool IsIdle(uint64_t nowUs) const noexcept;
 	// A COMMAND has waited for its acknowledgement longer than ReliableTimeoutMs.
@@ -323,13 +402,33 @@ private:
 
 	struct reliable_outgoing {
 		message Data;
+		// When SendReliable took it: ReliableTimeoutMs counts from there.
 		uint64_t FirstSentUs = 0;
 		uint64_t LastSentUs = 0;
-		// Of the last transmission's last fragment: orders the transmissions of all COMMANDs.
+		// Of the last transmission's last fragment: orders the transmissions of all COMMANDs. UINT64_MAX while the first
+		// waits in a queue.
 		uint64_t LastPacketNumber = 0;
 		uint64_t NextResendUs = 0;
 		uint64_t ResendDelayUs = 0;
-		uint16_t Transmissions = 0;  // 0 while the slot is free
+		uint16_t Transmissions = 0;  // 0 while the slot is free; counted when sent
+		// Waits in a queue, for its first transmission or a resend: no timer runs.
+		bool IsQueued = false;
+	};
+
+	// Queues of the pacer, in priority order.
+	enum queue_index : uint32_t { AUDIO_QUEUE, RESEND_QUEUE, COMMAND_QUEUE, VIDEO_QUEUE, RAW_QUEUE, QUEUE_COUNT };
+
+	// A message waiting for the pacer, from fragment NextFragment on.
+	struct queued_message {
+		// AUDIO, VIDEO and RAW: a copy of the fragments from FirstFragment on. COMMANDs: empty, the data is in m_Outgoing.
+		message Data;
+		uint64_t QueuedUs = 0;
+		uint32_t Sequence = 0;
+		uint16_t FragmentCount = 0;
+		uint16_t FirstFragment = 0;
+		uint16_t NextFragment = 0;
+		// Fragments were sent: the message is no longer dropped.
+		bool IsStarted = false;
 	};
 
 	struct reliable_incoming {
@@ -348,7 +447,36 @@ private:
 	uint64_t SendPending(uint64_t nowUs, packet_flags flags = packet_flags::NONE, datagram_route route = datagram_route::PEER);
 	// Returns the number of the packet the last fragment travels in.
 	uint64_t SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs);
+	// Appends the fragments from `next` on of a message of fragmentCount fragments, `data` starting at fragment `first`.
+	// Paced, it stops before starting a packet the pacer does not allow. Returns the next fragment not appended;
+	// packetNumber: the packet of the last one appended.
+	uint32_t AppendFragments(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data, uint32_t first,
+		uint32_t next, bool isPaced, uint64_t nowUs, uint64_t& packetNumber);
 	void SendHeartbeat(uint64_t nowUs);
+	void AppendFeedback(uint64_t nowUs);
+	void OnPacketReport(uint64_t packetNumber, bool isReceived, uint64_t arrivalUs);
+	void OnRateUpdated();
+
+	// Pacing.
+	static queue_index QueueOf(data_type type) noexcept;
+	static data_type TypeOf(queue_index queue) noexcept;
+	// No queue of this priority or higher holds anything: a message may go before the ones waiting.
+	bool IsAhead(queue_index queue) const noexcept;
+	void RefillPacer(uint64_t nowUs) noexcept;
+	int64_t PacerDepth() const noexcept;
+	bool HasBudget() const noexcept { return m_PacerCredit > 0; }
+	bool Enqueue(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data, uint32_t next, uint64_t nowUs);
+	void EnqueueCommand(queue_index queue, uint32_t sequence, uint32_t next, uint64_t nowUs);
+	// Sends what the queues hold, by priority, while the pacer allows.
+	void Release(uint64_t nowUs);
+	// False when the pacer stopped it.
+	bool ReleaseFront(queue_index queue, uint64_t nowUs);
+	void RemoveQueued(queue_index queue, uint32_t index) noexcept;
+	void DropStale(queue_index queue, uint64_t nowUs) noexcept;
+	// Makes room by dropping the oldest VIDEO, else AUDIO, not started.
+	bool DropOldestMedia() noexcept;
+	void ScheduleResend(uint32_t sequence, reliable_outgoing& slot, uint64_t nowUs);
+	void OnCommandSent(reliable_outgoing& slot, uint64_t packetNumber, bool isResend, uint64_t nowUs) noexcept;
 	receive_status ReceiveEchoReply(const packet_header& header, std::span<uint8_t> text, const crypto::mac& tag, uint64_t datagramSize,
 		uint64_t nowUs);
 
@@ -448,6 +576,17 @@ private:
 	close_reason m_PeerCloseReason = close_reason::NONE;
 	uint64_t m_ProbeNonce = 0;
 	link_stats m_Stats;
+
+	// UDP congestion control: the reports this side writes, the packets it sent waiting for theirs, and the estimate.
+	arrival_recorder m_Feedback;
+	packet_history m_History;
+	congestion_controller m_Congestion;
+	uint64_t m_NotifiedRate = 0;
+	// Token bucket, in bytes x 1'000'000: TargetRate per microsecond elapsed, at most PacerBurstUs of it.
+	int64_t m_PacerCredit = 0;
+	uint64_t m_PacerUpdatedUs = 0;
+	std::array<detail::fifo<queued_message>, QUEUE_COUNT> m_Queues;
+	uint32_t m_QueuedCount = 0;
 };
 
 // ====================================================================================================================
@@ -528,6 +667,8 @@ public:
 	virtual void OnSessionMigrated(server_session& session, const endpoint& previous) = 0;
 	// The session is CLOSED. Do not destroy it during the call: it is still running; remove it afterwards.
 	virtual void OnSessionClosed(server_session& session, close_reason reason) = 0;
+	// See link_host::OnRateChanged.
+	virtual void OnSessionRateChanged(server_session& session, uint64_t bytesPerSecond) { (void)session; (void)bytesPerSecond; }
 
 protected:
 	~server_session_host() = default;
@@ -589,6 +730,7 @@ private:
 	void SendDatagram(session_link& link, std::span<const uint8_t> datagram, datagram_route route, packet_contents contents) override;
 	void DeliverMessage(session_link& link, message& received) override;
 	uint32_t NextSignature() override;
+	void OnRateChanged(session_link& link, uint64_t bytesPerSecond) override;
 
 	void SendAccept(uint64_t nowUs);
 	void SendReject(close_reason reason, uint64_t nowUs);

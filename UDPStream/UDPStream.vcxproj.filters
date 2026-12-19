@@ -54,6 +54,9 @@
     <ClCompile Include="ClockDrift.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="network_congestion.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Main.h">
@@ -124,6 +127,9 @@
     </ClInclude>
     <ClInclude Include="Tools\Core\fsm_graph.h">
       <Filter>Header Files\Tools\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="network_congestion.h">
+      <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>
 </Project>

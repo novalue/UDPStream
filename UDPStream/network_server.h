@@ -59,6 +59,13 @@ public:
 	virtual void OnMessage(server& owner, uint32_t clientId, message& received) = 0;
 	// The last call for this client, after OnAuthenticate, whether it was accepted or not.
 	virtual void OnDisconnected(server& owner, uint32_t clientId, close_reason reason) = 0;
+	// UDP: the rate the path to the client takes moved by an eighth or more: see session_link::TargetRate. Only the newest
+	// rate is told, after the messages that arrived with it; none after OnDisconnected.
+	virtual void OnRateChanged(server& owner, uint32_t clientId, uint64_t bytesPerSecond) {
+		(void)owner;
+		(void)clientId;
+		(void)bytesPerSecond;
+	}
 
 protected:
 	~server_handler() = default;
@@ -111,6 +118,12 @@ struct server_stats {
 	uint64_t DatagramsDropped = 0;
 };
 
+// One client's session.
+struct session_stats {
+	link_stats Link;
+	uint64_t RttUs = 0;
+};
+
 namespace detail {
 	struct server_state;
 }
@@ -160,6 +173,8 @@ public:
 	endpoint TcpAddress() const noexcept;
 	const crypto::public_key& IdentityKey() const noexcept;
 	server_stats Stats() const noexcept;
+	// False when the client is unknown or still authenticating.
+	bool SessionStats(uint32_t clientId, session_stats& stats) const;
 	// The system's error code of the socket that failed to open in Start.
 	int LastError() const noexcept;
 

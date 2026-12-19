@@ -14,6 +14,12 @@ uint64_t NowUs() noexcept {
 
 static constexpr uint64_t MsToUs(uint32_t milliseconds) noexcept { return static_cast<uint64_t>(milliseconds) * 1000; }
 
+// The pacer lets this much of the rate build up while idle: enough to cover the period between ticks, even where timers
+// are coarse (15.6 ms on Windows by default).
+static constexpr uint64_t PacerBurstUs = 20'000;
+// Pacer credit units per byte: credit grows by the rate (bytes per second) per microsecond.
+static constexpr int64_t CreditPerByte = 1'000'000;
+
 // ====================================================================================================================
 // fragment_assembly
 
@@ -81,7 +87,7 @@ session_link::session_link(session_role role, transport_type transport, const se
 	link_host& host) noexcept
 	: m_Role(role), m_Transport(transport), m_Config(config), m_Pool(pool), m_Host(host),
 	  m_SmoothedRttUs(MsToUs(config.InitialRttMs)), m_RttVariationUs(MsToUs(config.InitialRttMs) / 2),
-	  m_LatestRttUs(MsToUs(config.InitialRttMs)) {}
+	  m_LatestRttUs(MsToUs(config.InitialRttMs)), m_Congestion(config.InitialSendRate, config.MinSendRate, config.MaxSendRate) {}
 
 void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::session_keys& keys, uint64_t nowUs) noexcept {
 	m_ClientId = clientId;
@@ -96,6 +102,16 @@ void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::ses
 	m_HighestPacketNumber = 0;
 	m_PacketWindow.fill(0);
 	m_EchoPacketNumber = 0;
+	m_Feedback.Reset();
+	m_History.Reset();
+	m_Congestion = congestion_controller(m_Config.InitialSendRate, m_Config.MinSendRate, m_Config.MaxSendRate);
+	m_NotifiedRate = m_Congestion.TargetRate();
+	m_Stats.TargetRate = TargetRate();
+	m_PacerCredit = PacerDepth();
+	m_PacerUpdatedUs = nowUs;
+	for (detail::fifo<queued_message>& queue : m_Queues) queue.Clear();
+	m_QueuedCount = 0;
+	m_Stats.QueuedBytes = 0;
 	Restart(nowUs);
 }
 
@@ -162,24 +178,42 @@ uint64_t session_link::SendPending(uint64_t nowUs, packet_flags flags, datagram_
 	if (route == datagram_route::PEER) m_IsAckPending = false;
 	++m_Stats.DatagramsSent;
 	m_Stats.BytesSent += size;
+	if (m_Transport == transport_type::UDP) {
+		m_History.Add(header.PacketNumber, nowUs, static_cast<uint32_t>(size));
+		if (m_Config.IsPaced) m_PacerCredit -= static_cast<int64_t>(size) * CreditPerByte;
+	}
 	m_Host.SendDatagram(*this, { m_Pending.data(), size }, route, contents);
 	return header.PacketNumber;
 }
 
+static uint32_t FragmentCountOf(size_t size) noexcept {
+	return size <= MaxFragmentPayload ? 1 : static_cast<uint32_t>((size + MaxFragmentPayload - 1) / MaxFragmentPayload);
+}
+
 uint64_t session_link::SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs) {
-	const size_t fragmentCount = data.size() <= MaxFragmentPayload ? 1 : (data.size() + MaxFragmentPayload - 1) / MaxFragmentPayload;
+	uint64_t packetNumber = 0;
+	AppendFragments(type, sequence, FragmentCountOf(data.size()), data, 0, 0, false, nowUs, packetNumber);
+	return packetNumber;
+}
+
+uint32_t session_link::AppendFragments(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data,
+	uint32_t first, uint32_t next, bool isPaced, uint64_t nowUs, uint64_t& packetNumber) {
 	frame value;
 	value.Type = type;
 	value.Sequence = sequence;
 	value.FragmentCount = static_cast<uint16_t>(fragmentCount);
-	uint64_t packetNumber = 0;
-	for (size_t index = 0; index < fragmentCount; ++index) {
-		const size_t offset = index * MaxFragmentPayload;
-		value.FragmentIndex = static_cast<uint16_t>(index);
+	for (; next < fragmentCount; ++next) {
+		const size_t offset = static_cast<size_t>(next - first) * MaxFragmentPayload;
+		value.FragmentIndex = static_cast<uint16_t>(next);
 		value.Data = data.subspan(offset, (std::min)(data.size() - offset, size_t{ MaxFragmentPayload }));
+		if (isPaced) {
+			// A packet started is filled; a new one waits for the pacer.
+			if (m_PendingSize + FrameSize(type, fragmentCount > 1, value.Data.size()) > MaxFramesSize) SendPending(nowUs);
+			if (m_PendingSize == 0 && !HasBudget()) break;
+		}
 		packetNumber = AppendFrame(value, nowUs);
 	}
-	return packetNumber;
+	return next;
 }
 
 void session_link::Flush(uint64_t nowUs) {
@@ -193,7 +227,24 @@ bool session_link::Send(data_type type, std::span<const uint8_t> data, uint64_t 
 	unreliable_channel& channel = m_Unreliable[static_cast<size_t>(channelIndex)];
 	// Sequence 0 is never used: it marks an empty replay window.
 	if (++channel.SendSequence == 0) ++channel.SendSequence;
-	SendFragments(type, channel.SendSequence, data, nowUs);
+	if (!IsPaced()) {
+		SendFragments(type, channel.SendSequence, data, nowUs);
+	}
+	else {
+		const queue_index queue = QueueOf(type);
+		const uint32_t fragmentCount = FragmentCountOf(data.size());
+		uint32_t next = 0;
+		if (IsAhead(queue)) {
+			RefillPacer(nowUs);
+			uint64_t packetNumber = 0;
+			next = AppendFragments(type, channel.SendSequence, fragmentCount, data, 0, 0, true, nowUs, packetNumber);
+		}
+		if (next < fragmentCount && !Enqueue(type, channel.SendSequence, fragmentCount, data, next, nowUs)) {
+			++m_Stats.SendsRefused;
+			return false;
+		}
+		Release(nowUs);
+	}
 	++m_Stats.MessagesSent;
 	if (isFlushed) Flush(nowUs);
 	return true;
@@ -210,10 +261,16 @@ bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs, b
 		if (isFlushed) Flush(nowUs);
 		return true;
 	}
-	if (ReliableInFlight() >= ReliableWindow) return false;
+	if (ReliableInFlight() >= ReliableWindow) {
+		++m_Stats.SendsRefused;
+		return false;
+	}
 
 	message copy = m_Pool.Acquire(static_cast<uint32_t>(data.size()));
-	if (!copy) return false;
+	if (!copy) {
+		++m_Stats.SendsRefused;
+		return false;
+	}
 	if (!data.empty()) std::memcpy(copy.Data().data(), data.data(), data.size());
 
 	const uint32_t sequence = m_NextReliableSequence;
@@ -223,14 +280,268 @@ bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs, b
 	slot.FirstSentUs = nowUs;
 	slot.LastSentUs = nowUs;
 	slot.ResendDelayUs = ResendDelayUs();
-	slot.NextResendUs = nowUs + slot.ResendDelayUs;
 	slot.Transmissions = 1;
 	++m_NextReliableSequence;
 
-	slot.LastPacketNumber = SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
+	if (!IsPaced()) {
+		slot.LastPacketNumber = SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
+		slot.NextResendUs = nowUs + slot.ResendDelayUs;
+		slot.IsQueued = false;
+	}
+	else {
+		const uint32_t fragmentCount = FragmentCountOf(data.size());
+		uint32_t next = 0;
+		uint64_t packetNumber = 0;
+		if (IsAhead(COMMAND_QUEUE)) {
+			RefillPacer(nowUs);
+			next = AppendFragments(data_type::COMMAND, sequence, fragmentCount, slot.Data.Data(), 0, 0, true, nowUs, packetNumber);
+		}
+		if (next == fragmentCount) {
+			OnCommandSent(slot, packetNumber, false, nowUs);
+		}
+		else {
+			slot.IsQueued = true;
+			slot.LastPacketNumber = UINT64_MAX;
+			slot.NextResendUs = UINT64_MAX;
+			EnqueueCommand(COMMAND_QUEUE, sequence, next, nowUs);
+		}
+		Release(nowUs);
+	}
 	++m_Stats.MessagesSent;
 	if (isFlushed) Flush(nowUs);
 	return true;
+}
+
+// ====================================================================================================================
+// session_link: pacing
+
+session_link::queue_index session_link::QueueOf(data_type type) noexcept {
+	switch (type) {
+		case data_type::AUDIO: return AUDIO_QUEUE;
+		case data_type::VIDEO: return VIDEO_QUEUE;
+		default: return RAW_QUEUE;
+	}
+}
+
+data_type session_link::TypeOf(queue_index queue) noexcept {
+	switch (queue) {
+		case AUDIO_QUEUE: return data_type::AUDIO;
+		case VIDEO_QUEUE: return data_type::VIDEO;
+		case RAW_QUEUE: return data_type::RAW;
+		default: return data_type::COMMAND;
+	}
+}
+
+bool session_link::IsAhead(queue_index queue) const noexcept {
+	for (uint32_t index = 0; index <= queue; ++index) {
+		if (!m_Queues[index].IsEmpty()) return false;
+	}
+	return true;
+}
+
+// The bytes of an AUDIO, VIDEO or RAW still to send; 0 for COMMANDs, whose data is not queued.
+static uint64_t QueuedSizeOf(uint32_t dataSize, uint32_t firstFragment, uint32_t nextFragment) noexcept {
+	const uint64_t sent = static_cast<uint64_t>(nextFragment - firstFragment) * MaxFragmentPayload;
+	return sent >= dataSize ? 0 : dataSize - sent;
+}
+
+int64_t session_link::PacerDepth() const noexcept {
+	const int64_t burst = static_cast<int64_t>(m_Congestion.TargetRate() * PacerBurstUs);
+	return (std::max)(burst, static_cast<int64_t>(2 * MaxDatagramSize) * CreditPerByte);
+}
+
+void session_link::RefillPacer(uint64_t nowUs) noexcept {
+	if (nowUs <= m_PacerUpdatedUs) return;
+	const uint64_t elapsedUs = (std::min)(nowUs - m_PacerUpdatedUs, PacerBurstUs);
+	m_PacerUpdatedUs = nowUs;
+	const int64_t depth = PacerDepth();
+	if (m_PacerCredit >= depth) return;
+	m_PacerCredit = (std::min)(m_PacerCredit + static_cast<int64_t>(m_Congestion.TargetRate() * elapsedUs), depth);
+}
+
+bool session_link::Enqueue(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data, uint32_t next,
+	uint64_t nowUs) {
+	const std::span<const uint8_t> rest = data.subspan(static_cast<size_t>(next) * MaxFragmentPayload);
+	// Fragments were sent: the rest goes whatever the limit, or the peer would wait for it in vain.
+	const bool isStarted = next > 0;
+	if (!isStarted) {
+		const auto isOver = [&] { return m_Stats.QueuedBytes + rest.size() > m_Config.MaxQueuedBytes; };
+		if (type != data_type::RAW) {
+			while (isOver() && DropOldestMedia()) {}
+		}
+		if (isOver()) return false;
+	}
+	message copy = m_Pool.Acquire(static_cast<uint32_t>(rest.size()));
+	if (!copy) return false;
+	if (!rest.empty()) std::memcpy(copy.Data().data(), rest.data(), rest.size());
+
+	queued_message item;
+	item.Data = std::move(copy);
+	item.QueuedUs = nowUs;
+	item.Sequence = sequence;
+	item.FragmentCount = static_cast<uint16_t>(fragmentCount);
+	item.FirstFragment = static_cast<uint16_t>(next);
+	item.NextFragment = static_cast<uint16_t>(next);
+	item.IsStarted = isStarted;
+	m_Queues[QueueOf(type)].Push(std::move(item));
+	++m_QueuedCount;
+	m_Stats.QueuedBytes += rest.size();
+	return true;
+}
+
+void session_link::EnqueueCommand(queue_index queue, uint32_t sequence, uint32_t next, uint64_t nowUs) {
+	queued_message item;
+	item.QueuedUs = nowUs;
+	item.Sequence = sequence;
+	item.NextFragment = static_cast<uint16_t>(next);
+	item.IsStarted = next > 0;
+	m_Queues[queue].Push(std::move(item));
+	++m_QueuedCount;
+}
+
+void session_link::Release(uint64_t nowUs) {
+	if (m_QueuedCount == 0) return;
+	RefillPacer(nowUs);
+	DropStale(AUDIO_QUEUE, nowUs);
+	DropStale(VIDEO_QUEUE, nowUs);
+	for (uint32_t queue = 0; queue < QUEUE_COUNT; ++queue) {
+		while (!m_Queues[queue].IsEmpty()) {
+			if (!ReleaseFront(static_cast<queue_index>(queue), nowUs)) return;
+		}
+	}
+}
+
+bool session_link::ReleaseFront(queue_index queue, uint64_t nowUs) {
+	queued_message& item = m_Queues[queue].Front();
+	uint64_t packetNumber = 0;
+	if (queue == COMMAND_QUEUE || queue == RESEND_QUEUE) {
+		const bool isInWindow = Distance(m_OldestUnacked, item.Sequence) >= 0 && Distance(item.Sequence, m_NextReliableSequence) > 0;
+		reliable_outgoing* slot = isInWindow ? &m_Outgoing.At(item.Sequence) : nullptr;
+		// Acknowledged meanwhile.
+		if (slot == nullptr || slot->Transmissions == 0 || !slot->IsQueued) {
+			RemoveQueued(queue, 0);
+			return true;
+		}
+		const std::span<const uint8_t> data = slot->Data.Data();
+		const uint32_t fragmentCount = FragmentCountOf(data.size());
+		const uint32_t next = AppendFragments(data_type::COMMAND, item.Sequence, fragmentCount, data, 0, item.NextFragment, true, nowUs,
+			packetNumber);
+		if (next < fragmentCount) {
+			item.NextFragment = static_cast<uint16_t>(next);
+			item.IsStarted = next > 0;
+			return false;
+		}
+		OnCommandSent(*slot, packetNumber, queue == RESEND_QUEUE, nowUs);
+		RemoveQueued(queue, 0);
+		return true;
+	}
+
+	const uint64_t sizeBefore = QueuedSizeOf(item.Data.Size(), item.FirstFragment, item.NextFragment);
+	const uint32_t next = AppendFragments(TypeOf(queue), item.Sequence, item.FragmentCount, item.Data.Data(), item.FirstFragment,
+		item.NextFragment, true, nowUs, packetNumber);
+	if (next < item.FragmentCount) {
+		m_Stats.QueuedBytes -= sizeBefore - QueuedSizeOf(item.Data.Size(), item.FirstFragment, next);
+		item.NextFragment = static_cast<uint16_t>(next);
+		item.IsStarted = next > 0;
+		return false;
+	}
+	RemoveQueued(queue, 0);
+	return true;
+}
+
+void session_link::RemoveQueued(queue_index queue, uint32_t index) noexcept {
+	detail::fifo<queued_message>& items = m_Queues[queue];
+	const queued_message& item = items[index];
+	m_Stats.QueuedBytes -= QueuedSizeOf(item.Data.Size(), item.FirstFragment, item.NextFragment);
+	items.Remove(index);
+	--m_QueuedCount;
+}
+
+void session_link::DropStale(queue_index queue, uint64_t nowUs) noexcept {
+	detail::fifo<queued_message>& items = m_Queues[queue];
+	// Oldest first; one started is at the front, and finishes.
+	const uint32_t index = !items.IsEmpty() && items.Front().IsStarted ? 1 : 0;
+	const uint64_t maxDelayUs = MsToUs(m_Config.MaxQueueDelayMs);
+	while (index < items.Size() && nowUs >= items[index].QueuedUs + maxDelayUs) {
+		RemoveQueued(queue, index);
+		++m_Stats.MessagesExpired;
+	}
+}
+
+bool session_link::DropOldestMedia() noexcept {
+	for (const queue_index queue : { VIDEO_QUEUE, AUDIO_QUEUE }) {
+		detail::fifo<queued_message>& items = m_Queues[queue];
+		const uint32_t index = !items.IsEmpty() && items.Front().IsStarted ? 1 : 0;
+		if (index < items.Size()) {
+			RemoveQueued(queue, index);
+			++m_Stats.MessagesExpired;
+			return true;
+		}
+	}
+	return false;
+}
+
+void session_link::ScheduleResend(uint32_t sequence, reliable_outgoing& slot, uint64_t nowUs) {
+	slot.IsQueued = true;
+	slot.NextResendUs = UINT64_MAX;
+	EnqueueCommand(RESEND_QUEUE, sequence, 0, nowUs);
+}
+
+void session_link::OnCommandSent(reliable_outgoing& slot, uint64_t packetNumber, bool isResend, uint64_t nowUs) noexcept {
+	slot.IsQueued = false;
+	slot.LastPacketNumber = packetNumber;
+	slot.LastSentUs = nowUs;
+	slot.NextResendUs = nowUs + slot.ResendDelayUs;
+	if (isResend) {
+		if (slot.Transmissions < UINT16_MAX) ++slot.Transmissions;
+		++m_Stats.Resends;
+	}
+}
+
+// ====================================================================================================================
+// session_link: congestion control
+
+// A flush writes at most this many reports: the rest wait for the next.
+static constexpr uint32_t MaxReportsPerFlush = 8;
+
+void session_link::AppendFeedback(uint64_t nowUs) {
+	if (m_Transport != transport_type::UDP || !m_Feedback.IsDue(nowUs)) return;
+	std::array<uint8_t, MaxFeedbackSize> report;
+	for (uint32_t count = 0; count < MaxReportsPerFlush && m_Feedback.HasReport(); ++count) {
+		const uint32_t size = m_Feedback.WriteReport(report);
+		if (size == 0) break;
+		AppendControl({ report.data(), size }, nowUs);
+	}
+}
+
+void session_link::OnPacketReport(uint64_t packetNumber, bool isReceived, uint64_t arrivalUs) {
+	using packet_state = packet_history::packet_state;
+	packet_history::entry* sent = m_History.Find(packetNumber);
+	if (sent == nullptr || sent->State == packet_state::RECEIVED) return;
+	if (isReceived) {
+		if (sent->State == packet_state::LOST) {
+			m_Congestion.OnLossUndone();
+			--m_Stats.PacketsLost;
+		}
+		sent->State = packet_state::RECEIVED;
+		m_Congestion.OnPacketReceived(sent->SentUs, arrivalUs, sent->Size);
+		++m_Stats.PacketsAcked;
+	}
+	else if (sent->State == packet_state::PENDING) {
+		sent->State = packet_state::LOST;
+		m_Congestion.OnPacketLost();
+		++m_Stats.PacketsLost;
+	}
+}
+
+void session_link::OnRateUpdated() {
+	const uint64_t rate = m_Congestion.TargetRate();
+	m_Stats.TargetRate = rate;
+	m_Stats.AckedRate = m_Congestion.AckedRate();
+	if (8 * rate >= 9 * m_NotifiedRate || 8 * rate <= 7 * m_NotifiedRate) {
+		m_NotifiedRate = rate;
+		m_Host.OnRateChanged(*this, rate);
+	}
 }
 
 void session_link::SendAuth(std::span<const uint8_t> payload, uint64_t nowUs) {
@@ -308,7 +619,7 @@ void session_link::ResetPath(uint64_t rttSampleUs, uint64_t nowUs) noexcept {
 	// What the old path lost is resent now, at the pace of the new one.
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
-		if (slot.Transmissions == 0) continue;
+		if (slot.Transmissions == 0 || slot.IsQueued) continue;
 		slot.ResendDelayUs = ResendDelayUs();
 		slot.NextResendUs = nowUs;
 	}
@@ -373,23 +684,30 @@ void session_link::Acknowledge(uint32_t sequence, uint64_t nowUs) {
 	reliable_outgoing& slot = m_Outgoing.At(sequence);
 	if (slot.Transmissions == 0) return;
 	// Karn: a resent COMMAND does not tell which transmission was acknowledged.
-	if (slot.Transmissions == 1) {
-		if (nowUs >= slot.FirstSentUs) AddRttSample(nowUs - slot.FirstSentUs);
+	if (slot.Transmissions == 1 && slot.LastPacketNumber != UINT64_MAX) {
+		if (nowUs >= slot.LastSentUs) AddRttSample(nowUs - slot.LastSentUs);
 		m_AckedPacketNumber = (std::max)(m_AckedPacketNumber, slot.LastPacketNumber);
 	}
 	slot.Data.Release();
 	slot.Transmissions = 0;
+	slot.IsQueued = false;
 }
 
 void session_link::ResendLost(uint64_t nowUs) {
 	const uint64_t lossDelayUs = LossDelayUs();
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
-		if (slot.Transmissions == 0 || slot.LastPacketNumber >= m_AckedPacketNumber || nowUs < slot.LastSentUs + lossDelayUs) continue;
+		if (slot.Transmissions == 0 || slot.IsQueued || slot.LastPacketNumber >= m_AckedPacketNumber || nowUs < slot.LastSentUs + lossDelayUs) {
+			continue;
+		}
 		// Not a timeout: the path still delivers, the resend delay is kept.
+		++m_Stats.FastResends;
+		if (IsPaced()) {
+			ScheduleResend(sequence, slot, nowUs);
+			continue;
+		}
 		Resend(sequence, slot, nowUs);
 		slot.NextResendUs = nowUs + slot.ResendDelayUs;
-		++m_Stats.FastResends;
 	}
 }
 
@@ -485,6 +803,7 @@ receive_status session_link::Receive(const packet_header& header, message& datag
 		return receive_status::BAD_MAC;
 	}
 	MarkPacket(header.PacketNumber);
+	if (m_Transport == transport_type::UDP) m_Feedback.Record(header.PacketNumber, nowUs);
 
 	// Server: the client switched to the proposed Signature.
 	if (m_ProposedSignature != 0 && header.Signature == m_ProposedSignature) {
@@ -519,14 +838,23 @@ static int RankOf(receive_status status) noexcept {
 	}
 }
 
+static bool IsFeedback(const frame& value) noexcept {
+	return value.Type == data_type::CONTROL && !value.Data.empty() && value.Data[0] == static_cast<uint8_t>(control_type::FEEDBACK);
+}
+
 receive_status session_link::ReceiveFrames(const packet_header& header, message& datagram, uint64_t nowUs) {
 	// Read from this view: the last frame may move the datagram.
 	const std::span<const uint8_t> frames = std::as_const(datagram).Data().subspan(HeaderSize);
 	receive_status result = receive_status::ACCEPTED;
+	bool isEliciting = m_Transport != transport_type::UDP;
 	uint32_t offset = 0;
 	while (offset < frames.size()) {
 		frame value;
 		if (!ReadFrame(frames, offset, value)) return receive_status::MALFORMED;
+		if (!isEliciting && !IsFeedback(value)) {
+			isEliciting = true;
+			m_Feedback.Elicit(nowUs);
+		}
 		const bool isLast = offset == frames.size();
 		receive_status status;
 		switch (value.Type) {
@@ -605,6 +933,15 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 			if (!ReadPayload(payload, probeAck)) return receive_status::MALFORMED;
 			m_ProbeNonce = probeAck.Nonce;
 			return receive_status::PROBE_ACKED;
+		}
+		case control_type::FEEDBACK: {
+			if (m_Transport != transport_type::UDP) return receive_status::IGNORED;
+			const bool isValid = ReadFeedback(payload, [this](uint64_t packetNumber, bool isReceived, uint64_t arrivalUs) {
+				OnPacketReport(packetNumber, isReceived, arrivalUs);
+			});
+			m_Congestion.Update(m_SmoothedRttUs, nowUs);
+			OnRateUpdated();
+			return isValid ? receive_status::ACCEPTED : receive_status::MALFORMED;
 		}
 		// Handled before opening: a sealed one is not what the server sends.
 		case control_type::UNKNOWN_SESSION:
@@ -849,10 +1186,20 @@ void session_link::Tick(uint64_t nowUs) {
 	ResendLost(nowUs);
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
-		if (slot.Transmissions == 0 || nowUs < slot.NextResendUs) continue;
-		Resend(sequence, slot, nowUs);
+		if (slot.Transmissions == 0 || slot.IsQueued || nowUs < slot.NextResendUs) continue;
 		slot.ResendDelayUs = (std::min)(slot.ResendDelayUs * 2, MaxResendDelayUs);
+		if (IsPaced()) {
+			ScheduleResend(sequence, slot, nowUs);
+			continue;
+		}
+		Resend(sequence, slot, nowUs);
 		slot.NextResendUs = nowUs + slot.ResendDelayUs;
+	}
+
+	if (m_Transport == transport_type::UDP) {
+		// Reports later than this are not waited for: the packet neither arrived nor was lost.
+		const uint64_t reportWaitUs = 1'000'000 + 4 * m_SmoothedRttUs;
+		if (nowUs > reportWaitUs) m_History.Expire(nowUs - reportWaitUs);
 	}
 
 	if (nowUs >= m_NextHeartbeatUs) SendHeartbeat(nowUs);
@@ -861,6 +1208,8 @@ void session_link::Tick(uint64_t nowUs) {
 }
 
 void session_link::FlushAck(uint64_t nowUs) {
+	Release(nowUs);
+	AppendFeedback(nowUs);
 	if (m_PendingSize != 0 || m_IsAckPending) SendPending(nowUs);
 }
 
@@ -1170,6 +1519,10 @@ void server_session::DeliverMessage(session_link&, message& received) {
 
 uint32_t server_session::NextSignature() {
 	return m_Host.NextSignature();
+}
+
+void server_session::OnRateChanged(session_link&, uint64_t bytesPerSecond) {
+	m_Host.OnSessionRateChanged(*this, bytesPerSecond);
 }
 
 void server_session::SendAccept(uint64_t nowUs) {

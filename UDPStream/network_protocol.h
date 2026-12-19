@@ -50,7 +50,7 @@ static_assert(std::endian::native == std::endian::little, "The wire format is li
 
 // The bytes 'N' 'V' at the start of every datagram.
 inline constexpr uint16_t ProtocolMagic = 'N' | ('V' << 8);
-inline constexpr uint8_t ProtocolVersion = 2;
+inline constexpr uint8_t ProtocolVersion = 3;
 
 // Small enough to cross any IPv4 or IPv6 path without IP fragmentation (IPv6 guarantees 1280 bytes, minus headers).
 inline constexpr uint32_t MaxDatagramSize = 1200;
@@ -223,6 +223,8 @@ enum class control_type : uint8_t {
 	// The server has no session for this ClientId (expired or restarted): the client starts a new handshake. Its header
 	// repeats the ClientId and Signature of the packet it answers, and the client only believes it for its own ones.
 	UNKNOWN_SESSION = 5,
+	// Over UDP: which packets arrived and when, for the sender's congestion control (see network_congestion.h).
+	FEEDBACK = 6,
 };
 
 // Frame data is at any alignment, so these are packed and read with ReadPayload.
@@ -292,6 +294,15 @@ struct disconnect_payload {
 struct probe_payload {
 	control_type Type = control_type::PROBE;
 	uint64_t Nonce = 0;
+};
+
+// Followed by Count LEB128 values, one per packet number from FirstNumber: 0 when not received, else 1 + the zigzag of the
+// arrival time minus the previous one reported (BaseArrivalUs for the first), in microseconds of the receiver's clock.
+struct feedback_payload {
+	control_type Type = control_type::FEEDBACK;
+	uint64_t FirstNumber = 0;
+	uint64_t BaseArrivalUs = 0;
+	uint16_t Count = 0;
 };
 
 #pragma pack(pop)

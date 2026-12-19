@@ -10,6 +10,7 @@
 #include <optional>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "Tools/type_mutex.h"
@@ -107,6 +108,9 @@ struct session_entry final : work_item, server_session_host, std::enable_shared_
 	// Under Lock. Made by the worker once the handshake opened.
 	std::optional<server_session> Session;
 	std::vector<entry_event> Events;
+	// The newest rate not told to the handler yet (0: none): rates replace each other rather than queue with Events, where
+	// they would hold places of messages.
+	uint64_t PendingRate = 0;
 	// Scheduled and not yet found idle by Run: counted in server_state::BusyEntries.
 	bool IsWakePending = false;
 	// The session is over (or never started): the I/O thread removes the entry.
@@ -121,6 +125,8 @@ struct session_entry final : work_item, server_session_host, std::enable_shared_
 	// Worker only (the entry runs on one thread at a time).
 	std::unique_ptr<handshake_job> Handshake;
 	std::vector<entry_event> Dispatching;
+	// The rate last told: a rate that moved and came back is not told again.
+	uint64_t NotifiedRate = 0;
 
 	// Opens the session's packets, apart from the handler calls: a slow handler does not hold its client's acknowledgements
 	// back. Scheduled through the entry, which it keeps alive.
@@ -162,6 +168,7 @@ private:
 	void OnSessionConnected(server_session& session) override;
 	void OnSessionMigrated(server_session& session, const endpoint& previous) override;
 	void OnSessionClosed(server_session& session, close_reason reason) override;
+	void OnSessionRateChanged(server_session& session, uint64_t bytesPerSecond) override;
 };
 
 struct server_state final : io_handler {
@@ -324,11 +331,15 @@ void session_entry::Push(entry_event_type type, close_reason reason, message* da
 bool session_entry::Run() {
 	if (Handshake) RunHandshake();
 
+	uint64_t rate;
 	{
 		std::scoped_lock lock(Lock);
 		Dispatching.swap(Events);
+		// Taken with the events: a CLOSED among them cleared it.
+		rate = std::exchange(PendingRate, 0);
+		if (rate == NotifiedRate) rate = 0;
 		// The handler's answers are packed together and sent when it returns.
-		IsCorked = !Dispatching.empty();
+		IsCorked = !Dispatching.empty() || rate != 0;
 	}
 	for (entry_event& event : Dispatching) {
 		switch (event.Type) {
@@ -338,11 +349,17 @@ bool session_entry::Run() {
 		}
 	}
 	Dispatching.clear();
+	// After the messages it came with.
+	if (rate != 0) {
+		NotifiedRate = rate;
+		Server.Handler.OnRateChanged(Server.Owner, ClientId, rate);
+	}
 
 	const udp_batch::locked_scope sending(Lock, Batch);
 	// With more to run, only the answers: the acknowledgements wait for the next answers.
+	const bool hasMore = !Events.empty() || PendingRate != 0;
 	if (Session && !IsClosed) {
-		if (Events.empty()) Session->Link().FlushAck(NowUs());
+		if (!hasMore) Session->Link().FlushAck(NowUs());
 		else Session->Link().Flush(NowUs());
 	}
 	if (IsCorked) {
@@ -350,7 +367,7 @@ bool session_entry::Run() {
 		if (Transport == transport_type::TCP) Connection->Flush();
 	}
 	// More came during the calls: run again, after the entries already waiting.
-	if (!Events.empty()) return true;
+	if (hasMore) return true;
 	IsWakePending = false;
 	Server.BusyEntries.fetch_sub(1, std::memory_order_release);
 	return false;
@@ -471,8 +488,15 @@ void session_entry::OnSessionConnected(server_session&) {
 
 void session_entry::OnSessionMigrated(server_session&, const endpoint&) {}
 
+void session_entry::OnSessionRateChanged(server_session&, uint64_t bytesPerSecond) {
+	if (IsClosed) return;
+	PendingRate = bytesPerSecond;
+	Wake();
+}
+
 void session_entry::OnSessionClosed(server_session&, close_reason reason) {
 	IsClosed = true;
+	PendingRate = 0;
 	Push(entry_event_type::CLOSED, reason, nullptr);
 }
 
@@ -987,6 +1011,17 @@ server_stats server::Stats() const noexcept {
 	stats.HandshakesFailed = m_State->HandshakesFailed.load(std::memory_order_relaxed);
 	stats.DatagramsDropped = m_State->DatagramsDropped.load(std::memory_order_relaxed);
 	return stats;
+}
+
+bool server::SessionStats(uint32_t clientId, session_stats& stats) const {
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session) return false;
+	const session_link& link = entry->Session->Link();
+	stats.Link = link.Stats();
+	stats.RttUs = link.RttUs();
+	return true;
 }
 
 int server::LastError() const noexcept {

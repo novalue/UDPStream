@@ -49,6 +49,11 @@ public:
 	// The session ended, or the handshake failed. isReconnecting: the client authenticates again by itself and
 	// OnConnected or OnDisconnected follows; otherwise this is the last call for this Connect.
 	virtual void OnDisconnected(client& owner, close_reason reason, bool isReconnecting) = 0;
+	// UDP: the rate the path to the server takes moved by an eighth or more: see session_link::TargetRate.
+	virtual void OnRateChanged(client& owner, uint64_t bytesPerSecond) {
+		(void)owner;
+		(void)bytesPerSecond;
+	}
 
 protected:
 	~client_handler() = default;
