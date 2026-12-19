@@ -5,9 +5,14 @@
 // RunOnce. It never interprets packets beyond the TCP framing: what to do with them is the server's or client's business.
 //
 // UDP: every datagram received comes in a message_pool buffer, which the handler may keep (std::move) without a copy.
-// SendTo is a plain sendto, callable from any thread; a datagram that does not fit the socket buffer is dropped, as the
-// network would. SendSegments sends a run of datagrams of one size in one system call, which the system splits (USO on
-// Windows, GSO on Linux); udp_batch gathers such runs.
+// Datagrams are at most MaxDatagramSize bytes both ways: larger ones are refused on send and dropped on receive. Windows
+// uses Registered I/O: the socket's receives stay posted in a registered ring the system writes into (a datagram arriving
+// while every slot waits for the loop is lost, as the network would lose it), and sends are copied into a registered send
+// ring under a per-socket lock, deferred and committed together; a thread finding the lock taken hands its datagrams to
+// the thread holding it rather than waiting. Linux reads with recvmmsg, with runs coalesced by the system (UDP_GRO) where
+// it can. SendTo is callable from any thread; a datagram that does not fit (socket buffer, send ring) is dropped.
+// SendSegments sends a run of datagrams of one size in as few system calls as it can, which the system splits (USO on
+// Windows for runs of MaxDatagramSize, GSO on Linux); udp_batch gathers such runs.
 //
 // TCP: the stream carries the same packets as UDP, one after the other: a packet is its header followed by PayloadSize
 // bytes, and is never larger than MaxDatagramSize. A connection sending anything else (wrong magic, packet too large) is
@@ -32,9 +37,11 @@
 namespace net {
 
 struct io_config {
-	// Windows: UDP receives kept posted per socket, so datagrams arriving together do not wait for a repost.
-	uint32_t UdpReceivesPosted = 32;
-	// Kernel buffer sizes of UDP sockets, 0 to keep the system's.
+	// Windows: receive slots of MaxDatagramSize kept posted per UDP socket, all the buffering a burst has there (Registered
+	// I/O drops what arrives with none posted). Linux ignores it.
+	uint32_t UdpReceivesPosted = 2048;
+	// Linux: kernel buffer sizes of UDP sockets, 0 to keep the system's. Windows: the size of each socket's send ring (at
+	// least 256 KiB).
 	uint32_t UdpSocketBufferSize = 4 << 20;
 	uint32_t SendQueueSoftLimit = 256 << 10;
 	uint32_t SendQueueHardLimit = 8 << 20;
@@ -62,10 +69,13 @@ public:
 	static constexpr uint32_t MaxSegments = 64;
 	static constexpr uint32_t MaxSegmentedSize = 63 << 10;
 
-	// False when the datagram could not be sent now (socket buffer full, unreachable address, socket closed).
+	// False when the datagram could not be sent now (larger than MaxDatagramSize, no room, unreachable address, socket
+	// closed). On Windows, one handed over to another thread sending at the time is reported sent, and is dropped there if
+	// the send ring is full.
 	bool SendTo(const endpoint& to, std::span<const uint8_t> datagram) noexcept;
-	// datagrams: one after the other, each segmentSize bytes but the last, which may be shorter. Sent in one system call
-	// within the limits above, one by one otherwise or where the system cannot segment them. False when any was not sent.
+	// datagrams: one after the other, each segmentSize bytes (at most MaxDatagramSize) but the last, which may be shorter.
+	// Sent in one system call within the limits above, one by one otherwise or where the system cannot segment them. False
+	// when any was not sent.
 	bool SendSegments(const endpoint& to, std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept;
 	// The address bound, with the port chosen by the system when 0 was asked.
 	const endpoint& Local() const noexcept;

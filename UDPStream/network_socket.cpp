@@ -43,6 +43,9 @@
 #ifndef UDP_SEGMENT
 #define UDP_SEGMENT 103
 #endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
 #endif
 
 namespace net {
@@ -311,7 +314,7 @@ private:
 struct io_loop_state;
 
 #ifdef _WIN32
-enum class operation_kind : uint8_t { UDP_RECEIVE, TCP_RECEIVE, TCP_SEND, TCP_CONNECT, ACCEPT };
+enum class operation_kind : uint8_t { UDP_NOTIFY, TCP_RECEIVE, TCP_SEND, TCP_CONNECT, ACCEPT };
 
 struct io_operation {
 	OVERLAPPED Overlapped{};
@@ -325,15 +328,50 @@ struct udp_impl;
 struct listener_impl;
 struct connection_impl;
 
-struct udp_receive : io_operation {
+// A UDP socket's receive completions are waiting: RIONotify posts it on the port.
+struct udp_notify : io_operation {
 	udp_impl* Socket;
-	message Buffer;
-	sockaddr_storage From{};
-	INT FromLength = 0;
-	DWORD Flags = 0;
-	bool IsPosted = false;
 
-	explicit udp_receive(udp_impl* socket) noexcept : io_operation(operation_kind::UDP_RECEIVE), Socket(socket) {}
+	explicit udp_notify(udp_impl* socket) noexcept : io_operation(operation_kind::UDP_NOTIFY), Socket(socket) {}
+};
+
+// Memory registered with RIO for the socket's life: the system reads and writes it without locking it per call.
+struct registered_area {
+	const RIO_EXTENSION_FUNCTION_TABLE* Rio = nullptr;
+	uint8_t* Bytes = nullptr;
+	size_t Size = 0;
+	RIO_BUFFERID Id = RIO_INVALID_BUFFERID;
+
+	registered_area() = default;
+	registered_area(const registered_area&) = delete;
+	registered_area& operator=(const registered_area&) = delete;
+	~registered_area() {
+		if (Id != RIO_INVALID_BUFFERID) Rio->RIODeregisterBuffer(Id);
+		if (Bytes) VirtualFree(Bytes, 0, MEM_RELEASE);
+	}
+
+	bool Allocate(const RIO_EXTENSION_FUNCTION_TABLE& rio, size_t size) noexcept {
+		Rio = &rio;
+		Bytes = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		if (!Bytes) return false;
+		Size = size;
+		Id = rio.RIORegisterBuffer(reinterpret_cast<PCHAR>(Bytes), static_cast<DWORD>(size));
+		return Id != RIO_INVALID_BUFFERID;
+	}
+	RIO_BUF Slice(uint64_t offset, uint32_t size) const noexcept { return { Id, static_cast<ULONG>(offset), size }; }
+};
+
+// The bytes of one UDP send call in the send ring, released once its last request completed.
+struct send_record {
+	uint64_t End;
+	uint32_t Remaining;
+};
+
+// A run handed over to the thread holding the send lock; its bytes follow the previous run's.
+struct pending_run {
+	endpoint To;
+	uint32_t SegmentSize;
+	uint32_t Size;
 };
 
 struct accept_operation : io_operation {
@@ -361,6 +399,44 @@ struct io_source {
 	source_kind Kind;
 	void* Owner;
 };
+
+// One datagram of a recvmmsg, or a run of them coalesced by the system.
+struct receive_slot {
+	sockaddr_storage From;
+	iovec Vector;
+	alignas(cmsghdr) char Control[CMSG_SPACE(sizeof(int))];
+};
+#endif
+
+// Several datagrams of one size to one address, the last maybe shorter.
+struct datagram_run {
+	const endpoint* To;
+	std::span<const uint8_t> Bytes;
+	uint32_t SegmentSize;
+};
+
+// The bytes of a run the system segments in one send.
+static constexpr uint32_t SegmentedChunk(uint32_t segmentSize) noexcept {
+	return (std::min)(udp_socket::MaxSegments, udp_socket::MaxSegmentedSize / segmentSize) * segmentSize;
+}
+
+#ifdef _WIN32
+// Sends in flight per UDP socket: datagrams, or runs the system segments.
+static constexpr uint32_t MaxSendsPosted = 4096;
+// The smallest send ring: a whole segmented run fits.
+static constexpr uint32_t MinSendRingSize = 256 << 10;
+// Sends handed over to the thread posting: beyond, senders wait for it instead.
+static constexpr uint32_t MaxPendingBytes = 1 << 20;
+// Batches the thread posting takes from the others before it leaves the rest to the loop.
+static constexpr uint32_t MaxDrainRounds = 4;
+// Each receive slot and each send starts with its address.
+static constexpr uint32_t AddressStride = 32;
+static_assert(sizeof(SOCKADDR_INET) <= AddressStride);
+#else
+// recvmmsg slots: datagrams, or with UDP_GRO runs of up to 64 KiB.
+static constexpr uint32_t DatagramSlots = 64;
+static constexpr uint32_t CoalescedSlots = 8;
+static constexpr uint32_t CoalescedSlotSize = 64 << 10;
 #endif
 
 struct udp_impl final : udp_socket {
@@ -368,18 +444,76 @@ struct udp_impl final : udp_socket {
 	native_socket Socket;
 	int Family;
 	endpoint LocalAddress;
-	// Cleared once the system refused to segment: SendSegments sends one by one from then on.
-	std::atomic<bool> IsSegmenting{ true };
+	// The buffer the next datagram is copied to, kept when the handler did not take the last one.
+	message Spare;
 #ifdef _WIN32
-	std::vector<std::unique_ptr<udp_receive>> Receives;
+	// Registered I/O. Receives: ReceiveSlots slots of MaxDatagramSize after their addresses, kept posted by the loop; a
+	// datagram arriving when none is posted is lost. Sends, from any thread under SendLock (the request queue takes one
+	// thread at a time): copied into a ring of bytes after their address, released in order once completed. A thread
+	// finding SendLock taken hands its datagrams over instead of waiting, and the holder posts them in the same commit.
+	const RIO_EXTENSION_FUNCTION_TABLE* Rio = nullptr;
+	RIO_RQ Queue = RIO_INVALID_RQ;
+	RIO_CQ ReceiveCompletions = RIO_INVALID_CQ;
+	RIO_CQ SendCompletions = RIO_INVALID_CQ;
+	registered_area ReceiveArea;
+	uint32_t ReceiveSlots = 0;
+	// Slots to post again: completed, or refused by the system.
+	std::vector<uint32_t> Unposted;
+	udp_notify Notify{ this };
+	bool IsNotifying = false;
+
+	nv::mutex SendLock;
+	registered_area SendArea;
+	std::unique_ptr<send_record[]> SendRecords;
+	uint64_t SendWritten = 0;
+	uint64_t SendReleased = 0;
+	uint64_t RecordsStarted = 0;
+	uint64_t RecordsReleased = 0;
+	uint32_t SendsOutstanding = 0;
+	// The size the system cuts every send into (USO, set on the socket), 0 when it cannot.
+	uint32_t SegmentSize = 0;
+	bool IsUncommitted = false;
+	// Sends handed over by threads finding SendLock taken: its holder posts them before it leaves.
+	nv::mutex PendingLock;
+	std::atomic<bool> HasPending{ false };
+	std::vector<pending_run> PendingRuns, DrainingRuns;
+	std::vector<uint8_t> PendingBytes, DrainingBytes;
 #else
 	io_source Source{ source_kind::UDP, this };
-	// The buffer the next datagram is received in, kept when the handler did not take the last one.
-	message Spare;
+	// Cleared once the system refused to segment: runs leave one datagram at a time from then on.
+	std::atomic<bool> IsSegmenting{ true };
+	// UDP_GRO: a run sent with GSO arrives whole in one slot.
+	bool IsCoalescing = false;
+	uint32_t ReceiveSlotSize = 0;
+	std::vector<uint8_t> ReceiveArea;
+	std::vector<receive_slot> Slots;
+	std::vector<mmsghdr> Headers;
 #endif
 
 	udp_impl(io_loop_state* loop, native_socket socket, int family) noexcept : Loop(loop), Socket(socket), Family(family) {}
-	~udp_impl() { if (Socket != InvalidSocket) CloseSocket(Socket); }
+	~udp_impl() {
+		if (Socket != InvalidSocket) CloseSocket(Socket);
+#ifdef _WIN32
+		// The request queue went with the socket.
+		if (ReceiveCompletions != RIO_INVALID_CQ) Rio->RIOCloseCompletionQueue(ReceiveCompletions);
+		if (SendCompletions != RIO_INVALID_CQ) Rio->RIOCloseCompletionQueue(SendCompletions);
+#endif
+	}
+
+	// False when any datagram was not sent: too large, an address of another family, no room, or the socket closed.
+	bool SendRuns(std::span<const datagram_run> runs) noexcept;
+#ifdef _WIN32
+	uint64_t AddressOffset(uint32_t slot) const noexcept { return uint64_t{ slot } * AddressStride; }
+	uint64_t SlotOffset(uint32_t slot) const noexcept { return uint64_t{ ReceiveSlots } * AddressStride + uint64_t{ slot } * MaxDatagramSize; }
+	void ReapSendsLocked() noexcept;
+	bool AllocateLocked(uint32_t size, uint64_t& offset) noexcept;
+	bool PostRunLocked(const endpoint& to, std::span<const uint8_t> bytes, uint32_t segmentSize) noexcept;
+	void CommitLocked() noexcept;
+	// Posts what other threads handed over, before anything sent after it.
+	void PostPendingLocked() noexcept;
+	// Posts what was handed over meanwhile, then releases SendLock.
+	void UnlockSending() noexcept;
+#endif
 };
 
 struct listener_impl final : tcp_listener {
@@ -475,8 +609,10 @@ struct io_loop_state {
 #ifdef _WIN32
 	HANDLE Port = nullptr;
 	LPFN_CONNECTEX ConnectEx = nullptr;
+	// Loaded with the first UDP socket.
+	RIO_EXTENSION_FUNCTION_TABLE Rio{};
 	std::atomic<int64_t> PendingOperations{ 0 };
-	// A receive or accept could not be posted (no buffer, no socket): retried at the next RunOnce.
+	// A receive, notification or accept could not be posted (no socket, system refusal): retried at the next RunOnce.
 	bool IsStarving = false;
 	bool IsWinsockStarted = false;
 #else
@@ -554,6 +690,17 @@ struct io_loop_state {
 		return true;
 	}
 
+	// Copies a datagram out of the receive area into a pool buffer, kept for the next one when the handler leaves it.
+	void DeliverDatagram(udp_impl& socket, const endpoint& from, const uint8_t* data, uint32_t size) {
+		if (size > MaxDatagramSize) return;
+		if (!socket.Spare) socket.Spare = Pool.Acquire(MaxDatagramSize);
+		// Without a buffer the datagram is lost, as a full network would lose it.
+		if (!socket.Spare) return;
+		std::memcpy(socket.Spare.Buffer().data(), data, size);
+		socket.Spare.SetData(0, size);
+		Handler.OnDatagram(socket, from, socket.Spare);
+	}
+
 	// Closing deadlines, and failures asked by other threads.
 	void ServeAttention() {
 		std::vector<std::shared_ptr<connection_impl>> waiting;
@@ -607,7 +754,9 @@ struct io_loop_state {
 
 #ifdef _WIN32
 	bool Associate(SOCKET socket) noexcept { return CreateIoCompletionPort(reinterpret_cast<HANDLE>(socket), Port, 0, 0) == Port; }
-	void PostReceive(udp_receive& receive);
+	// Posts the slots waiting once there are minimum of them, and asks for a notification of the next completions.
+	void ArmReceives(udp_impl& socket, size_t minimum = 1);
+	void ReceiveDatagrams(udp_impl& socket);
 	void PostAccept(accept_operation& accept);
 	void PostReceive(connection_impl& connection);
 	void Complete(io_operation& operation, bool isSuccess, DWORD bytes);
@@ -738,26 +887,54 @@ void connection_impl::WriteLocked() noexcept {
 	}
 }
 
-void io_loop_state::PostReceive(udp_receive& receive) {
-	if (!receive.Buffer) {
-		receive.Buffer = Pool.Acquire(MaxDatagramSize);
-		if (!receive.Buffer) {
-			IsStarving = true;
-			return;
+void io_loop_state::ArmReceives(udp_impl& socket, size_t minimum) {
+	if (socket.Socket == INVALID_SOCKET) return;
+	const RIO_EXTENSION_FUNCTION_TABLE& rio = *socket.Rio;
+	if (socket.Unposted.size() >= (std::max)(minimum, size_t{ 1 })) {
+		size_t posted = 0;
+		for (; posted < socket.Unposted.size(); ++posted) {
+			const uint32_t slot = socket.Unposted[posted];
+			RIO_BUF data = socket.ReceiveArea.Slice(socket.SlotOffset(slot), MaxDatagramSize);
+			RIO_BUF from = socket.ReceiveArea.Slice(socket.AddressOffset(slot), sizeof(SOCKADDR_INET));
+			if (!rio.RIOReceiveEx(socket.Queue, &data, 1, nullptr, &from, nullptr, nullptr, RIO_MSG_DEFER,
+				reinterpret_cast<PVOID>(uintptr_t{ slot }))) break;
 		}
+		if (posted > 0) {
+			rio.RIOReceiveEx(socket.Queue, nullptr, 0, nullptr, nullptr, nullptr, nullptr, RIO_MSG_COMMIT_ONLY, nullptr);
+			socket.Unposted.erase(socket.Unposted.begin(), socket.Unposted.begin() + static_cast<ptrdiff_t>(posted));
+		}
+		if (!socket.Unposted.empty()) IsStarving = true;
 	}
-	WSABUF buffer{ receive.Buffer.Capacity(), reinterpret_cast<CHAR*>(receive.Buffer.Buffer().data()) };
-	receive.Reset();
-	receive.FromLength = sizeof(receive.From);
-	receive.Flags = 0;
+	if (socket.IsNotifying) return;
 	PendingOperations.fetch_add(1, std::memory_order_relaxed);
-	if (WSARecvFrom(receive.Socket->Socket, &buffer, 1, nullptr, &receive.Flags, reinterpret_cast<sockaddr*>(&receive.From),
-		&receive.FromLength, &receive.Overlapped, nullptr) == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+	if (rio.RIONotify(socket.ReceiveCompletions) != ERROR_SUCCESS) {
 		PendingOperations.fetch_sub(1, std::memory_order_relaxed);
 		IsStarving = true;
 		return;
 	}
-	receive.IsPosted = true;
+	socket.IsNotifying = true;
+}
+
+void io_loop_state::ReceiveDatagrams(udp_impl& socket) {
+	socket.IsNotifying = false;
+	if (socket.Socket == INVALID_SOCKET) return;
+	// A bounded batch keeps the other sockets served: the notification comes at once while completions wait.
+	RIORESULT results[64];
+	ULONG count = socket.Rio->RIODequeueCompletion(socket.ReceiveCompletions, results, 64);
+	if (count == RIO_CORRUPT_CQ) count = 0;
+	for (ULONG index = 0; index < count; ++index) {
+		const RIORESULT& result = results[index];
+		const auto slot = static_cast<uint32_t>(result.RequestContext);
+		// A failure is a datagram too large or an ICMP error: nothing to deliver, the slot goes on.
+		if (result.Status == 0) {
+			const auto* from = reinterpret_cast<const sockaddr*>(socket.ReceiveArea.Bytes + socket.AddressOffset(slot));
+			DeliverDatagram(socket, FromSockaddr(from), socket.ReceiveArea.Bytes + socket.SlotOffset(slot), result.BytesTransferred);
+		}
+		socket.Unposted.push_back(slot);
+	}
+	// Reposting costs a system call: while more completions wait, done once an eighth of the slots wait; once drained,
+	// every slot goes back so a quiet socket takes the next burst with all of them.
+	ArmReceives(socket, count == std::size(results) ? socket.ReceiveSlots / 8 : 1);
 }
 
 void io_loop_state::PostAccept(accept_operation& accept) {
@@ -805,18 +982,9 @@ void io_loop_state::PostReceive(connection_impl& connection) {
 void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD bytes) {
 	PendingOperations.fetch_sub(1, std::memory_order_relaxed);
 	switch (operation.Kind) {
-	case operation_kind::UDP_RECEIVE: {
-		auto& receive = static_cast<udp_receive&>(operation);
-		receive.IsPosted = false;
-		if (receive.Socket->Socket == INVALID_SOCKET) return;
-		// A failure is a datagram too large or an ICMP error: nothing to deliver, the socket goes on.
-		if (isSuccess && receive.Buffer.SetData(0, bytes)) {
-			const endpoint from = FromSockaddr(reinterpret_cast<const sockaddr*>(&receive.From));
-			Handler.OnDatagram(*receive.Socket, from, receive.Buffer);
-		}
-		PostReceive(receive);
+	case operation_kind::UDP_NOTIFY:
+		ReceiveDatagrams(*static_cast<udp_notify&>(operation).Socket);
 		return;
-	}
 	case operation_kind::ACCEPT: {
 		auto& accept = static_cast<accept_operation&>(operation);
 		listener_impl& listener = *accept.Listener;
@@ -943,7 +1111,10 @@ io_loop::~io_loop() {
 			closesocket(std::exchange(connection->Socket, INVALID_SOCKET));
 		}
 	}
-	for (auto& socket : state.UdpSockets) closesocket(std::exchange(socket->Socket, INVALID_SOCKET));
+	for (auto& socket : state.UdpSockets) {
+		std::scoped_lock lock(socket->SendLock);
+		closesocket(std::exchange(socket->Socket, INVALID_SOCKET));
+	}
 	for (auto& listener : state.Listeners) closesocket(std::exchange(listener->Socket, INVALID_SOCKET));
 
 	// The system writes into the operations until they complete: wait for every one before freeing them.
@@ -960,7 +1131,7 @@ io_loop::~io_loop() {
 					auto* accept = static_cast<detail::accept_operation*>(operation);
 					if (accept->Accepted != INVALID_SOCKET) closesocket(std::exchange(accept->Accepted, INVALID_SOCKET));
 				}
-				else if (operation->Kind != detail::operation_kind::UDP_RECEIVE) {
+				else if (operation->Kind != detail::operation_kind::UDP_NOTIFY) {
 					static_cast<detail::connection_operation*>(operation)->Connection->Pending.fetch_sub(1);
 				}
 			}
@@ -979,38 +1150,65 @@ udp_socket* io_loop::OpenUdp(const endpoint& local) {
 	detail::io_loop_state& state = *m_State;
 	if (!state.IsValid) return nullptr;
 	const int family = detail::SocketFamily(local);
-	SOCKET handle = detail::CreateSocket(family, SOCK_DGRAM, IPPROTO_UDP);
+	SOCKET handle = WSASocketW(family, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+		WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_REGISTERED_IO);
 	if (handle == INVALID_SOCKET) {
 		state.Error = WSAGetLastError();
 		return nullptr;
 	}
 	auto socket = std::make_unique<detail::udp_impl>(&state, handle, family);
+	if (!state.Rio.cbSize) {
+		GUID id = WSAID_MULTIPLE_RIO;
+		RIO_EXTENSION_FUNCTION_TABLE table{};
+		DWORD bytes = 0;
+		if (WSAIoctl(handle, SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER, &id, sizeof(id), &table, sizeof(table), &bytes,
+			nullptr, nullptr) != 0) {
+			state.Error = WSAGetLastError();
+			return nullptr;
+		}
+		state.Rio = table;
+	}
+	const RIO_EXTENSION_FUNCTION_TABLE& rio = state.Rio;
+	socket->Rio = &rio;
 
 	if (family == AF_INET6) detail::SetOption(handle, IPPROTO_IPV6, IPV6_V6ONLY, 0);
-	if (state.Config.UdpSocketBufferSize > 0) {
-		detail::SetOption(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(state.Config.UdpSocketBufferSize));
-		detail::SetOption(handle, SOL_SOCKET, SO_SNDBUF, static_cast<int>(state.Config.UdpSocketBufferSize));
-	}
 	// Otherwise an ICMP "port unreachable" for a datagram sent fails the next receive.
 	BOOL isReported = FALSE;
 	DWORD bytes = 0;
 	WSAIoctl(handle, SIO_UDP_CONNRESET, &isReported, sizeof(isReported), nullptr, 0, &bytes, nullptr, nullptr);
-	// SendTo drops what does not fit instead of waiting.
-	u_long isNonBlocking = 1;
-	ioctlsocket(handle, FIONBIO, &isNonBlocking);
-
 	sockaddr_storage address;
 	const int length = detail::ToSockaddr(local, family, address);
-	if (bind(handle, reinterpret_cast<const sockaddr*>(&address), length) != 0 || !state.Associate(handle)) {
+	if (bind(handle, reinterpret_cast<const sockaddr*>(&address), length) != 0) {
 		state.Error = WSAGetLastError();
 		return nullptr;
 	}
 	socket->LocalAddress = detail::LocalAddressOf(handle);
-
-	for (uint32_t index = 0; index < state.Config.UdpReceivesPosted; ++index) {
-		socket->Receives.push_back(std::make_unique<detail::udp_receive>(socket.get()));
+	// Runs of full datagrams leave in one request: RIO takes no per-send option, so it is the socket's.
+	const DWORD segmentSize = MaxDatagramSize;
+	if (setsockopt(handle, IPPROTO_UDP, UDP_SEND_MSG_SIZE, reinterpret_cast<const char*>(&segmentSize), sizeof(segmentSize)) == 0) {
+		socket->SegmentSize = MaxDatagramSize;
 	}
-	for (auto& receive : socket->Receives) state.PostReceive(*receive);
+
+	const uint32_t slots = state.Config.UdpReceivesPosted;
+	const size_t sendRingSize = (std::max)(size_t{ state.Config.UdpSocketBufferSize }, size_t{ detail::MinSendRingSize });
+	socket->ReceiveSlots = slots;
+	socket->Unposted.reserve(slots);
+	for (uint32_t slot = 0; slot < slots; ++slot) socket->Unposted.push_back(slot);
+	socket->SendRecords = std::make_unique<detail::send_record[]>(detail::MaxSendsPosted);
+	RIO_NOTIFICATION_COMPLETION notification{};
+	notification.Type = RIO_IOCP_COMPLETION;
+	notification.Iocp.IocpHandle = state.Port;
+	notification.Iocp.Overlapped = &socket->Notify.Overlapped;
+	if (!socket->ReceiveArea.Allocate(rio, size_t{ slots } * (detail::AddressStride + MaxDatagramSize))
+		|| !socket->SendArea.Allocate(rio, sendRingSize)
+		|| (socket->ReceiveCompletions = rio.RIOCreateCompletionQueue(slots, &notification)) == RIO_INVALID_CQ
+		|| (socket->SendCompletions = rio.RIOCreateCompletionQueue(detail::MaxSendsPosted, nullptr)) == RIO_INVALID_CQ
+		|| (socket->Queue = rio.RIOCreateRequestQueue(handle, slots, 1, detail::MaxSendsPosted, 1, socket->ReceiveCompletions,
+			socket->SendCompletions, socket.get())) == RIO_INVALID_RQ) {
+		state.Error = WSAGetLastError();
+		return nullptr;
+	}
+	state.ArmReceives(*socket);
 	state.UdpSockets.push_back(std::move(socket));
 	return state.UdpSockets.back().get();
 }
@@ -1091,11 +1289,7 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 
 	if (state.IsStarving) {
 		state.IsStarving = false;
-		for (auto& socket : state.UdpSockets) {
-			for (auto& receive : socket->Receives) {
-				if (!receive->IsPosted) state.PostReceive(*receive);
-			}
-		}
+		for (auto& socket : state.UdpSockets) state.ArmReceives(*socket);
 		for (auto& listener : state.Listeners) {
 			for (auto& accept : listener->Accepts) {
 				if (!accept->IsPosted) state.PostAccept(*accept);
@@ -1116,6 +1310,10 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 		// The status the operation ended with: 0 is success.
 		const bool isSuccess = overlapped->Internal == 0;
 		state.Complete(*reinterpret_cast<detail::io_operation*>(overlapped), isSuccess, entries[index].dwNumberOfBytesTransferred);
+	}
+	// Sends a busy poster left over; if the lock is taken, its holder posts them.
+	for (auto& socket : state.UdpSockets) {
+		if (socket->HasPending.load(std::memory_order_acquire) && socket->SendLock.try_lock()) socket->UnlockSending();
 	}
 
 	state.ServeAttention();
@@ -1167,28 +1365,39 @@ void connection_impl::WriteLocked() noexcept {
 }
 
 void io_loop_state::ReceiveDatagrams(udp_impl& socket) {
-	// A bounded batch keeps the other sockets served; level-triggered epoll comes back for the rest.
-	for (int count = 0; count < 64; ++count) {
-		if (!socket.Spare) socket.Spare = Pool.Acquire(MaxDatagramSize);
-		sockaddr_storage from{};
-		socklen_t fromLength = sizeof(from);
-		ssize_t size;
-		if (socket.Spare) {
-			size = recvfrom(socket.Socket, socket.Spare.Buffer().data(), socket.Spare.Capacity(), 0, reinterpret_cast<sockaddr*>(&from), &fromLength);
+	// One call per event keeps the other sockets served; level-triggered epoll comes back for the rest.
+	const auto slots = static_cast<unsigned int>(socket.Headers.size());
+	for (mmsghdr& header : socket.Headers) {
+		header.msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+		header.msg_hdr.msg_controllen = socket.IsCoalescing ? sizeof(receive_slot::Control) : 0;
+		header.msg_hdr.msg_flags = 0;
+	}
+	int count;
+	do count = recvmmsg(socket.Socket, socket.Headers.data(), slots, MSG_DONTWAIT, nullptr);
+	while (count < 0 && errno == EINTR);
+	// Nothing more, or an ICMP error taken off the socket.
+	if (count <= 0) return;
+
+	for (int index = 0; index < count; ++index) {
+		msghdr& header = socket.Headers[index].msg_hdr;
+		// Larger than a slot: not a datagram of this protocol.
+		if (header.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) continue;
+		const uint32_t size = socket.Headers[index].msg_len;
+		uint32_t segmentSize = size;
+		for (cmsghdr* option = CMSG_FIRSTHDR(&header); option; option = CMSG_NXTHDR(&header, option)) {
+			if (option->cmsg_level != SOL_UDP || option->cmsg_type != UDP_GRO) continue;
+			int coalesced;
+			std::memcpy(&coalesced, CMSG_DATA(option), sizeof(coalesced));
+			if (coalesced > 0 && static_cast<uint32_t>(coalesced) < size) segmentSize = static_cast<uint32_t>(coalesced);
 		}
-		else {
-			// No buffer: the datagram is read and lost, as a full network would lose it.
-			uint8_t scratch[MaxDatagramSize];
-			size = recvfrom(socket.Socket, scratch, sizeof(scratch), 0, reinterpret_cast<sockaddr*>(&from), &fromLength);
-			if (size >= 0) continue;
-		}
-		if (size < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-			continue;
-		}
-		socket.Spare.SetData(0, static_cast<uint32_t>(size));
-		const endpoint sender = FromSockaddr(reinterpret_cast<const sockaddr*>(&from));
-		Handler.OnDatagram(socket, sender, socket.Spare);
+		const endpoint from = FromSockaddr(static_cast<const sockaddr*>(header.msg_name));
+		const uint8_t* data = socket.ReceiveArea.data() + size_t{ static_cast<uint32_t>(index) } * socket.ReceiveSlotSize;
+		uint32_t offset = 0;
+		do {
+			const uint32_t length = (std::min)(segmentSize, size - offset);
+			DeliverDatagram(socket, from, data + offset, length);
+			offset += length;
+		} while (offset < size);
 	}
 }
 
@@ -1317,6 +1526,25 @@ udp_socket* io_loop::OpenUdp(const endpoint& local) {
 		return nullptr;
 	}
 	created->LocalAddress = detail::LocalAddressOf(handle);
+
+	detail::udp_impl& socket = *created;
+	const int isCoalescing = 1;
+	socket.IsCoalescing = setsockopt(handle, SOL_UDP, UDP_GRO, &isCoalescing, sizeof(isCoalescing)) == 0;
+	const uint32_t slots = socket.IsCoalescing ? detail::CoalescedSlots : detail::DatagramSlots;
+	socket.ReceiveSlotSize = socket.IsCoalescing ? detail::CoalescedSlotSize : MaxDatagramSize;
+	socket.ReceiveArea.resize(size_t{ slots } * socket.ReceiveSlotSize);
+	socket.Slots.resize(slots);
+	socket.Headers.resize(slots);
+	for (uint32_t index = 0; index < slots; ++index) {
+		detail::receive_slot& slot = socket.Slots[index];
+		slot.Vector = { socket.ReceiveArea.data() + size_t{ index } * socket.ReceiveSlotSize, socket.ReceiveSlotSize };
+		msghdr& header = socket.Headers[index].msg_hdr;
+		header = {};
+		header.msg_name = &slot.From;
+		header.msg_iov = &slot.Vector;
+		header.msg_iovlen = 1;
+		header.msg_control = slot.Control;
+	}
 	state.UdpSockets.push_back(std::move(created));
 	return state.UdpSockets.back().get();
 }
@@ -1418,43 +1646,174 @@ int io_loop::LastError() const noexcept { return m_State->Error; }
 
 namespace detail {
 
+#ifdef _WIN32
+void udp_impl::ReapSendsLocked() noexcept {
+	RIORESULT results[64];
+	ULONG count;
+	do {
+		count = Rio->RIODequeueCompletion(SendCompletions, results, 64);
+		if (count == RIO_CORRUPT_CQ) return;
+		for (ULONG index = 0; index < count; ++index) {
+			--SendRecords[results[index].RequestContext % MaxSendsPosted].Remaining;
+			--SendsOutstanding;
+		}
+	} while (count == 64);
+	// Completions come in any order; the ring is freed in the order it was written.
+	while (RecordsReleased < RecordsStarted) {
+		const send_record& record = SendRecords[RecordsReleased % MaxSendsPosted];
+		if (record.Remaining != 0) break;
+		SendReleased = record.End;
+		++RecordsReleased;
+	}
+}
+
+bool udp_impl::AllocateLocked(uint32_t size, uint64_t& offset) noexcept {
+	uint64_t start = SendWritten;
+	const uint64_t position = start % SendArea.Size;
+	// A send is contiguous: the end of the ring too short for it is skipped.
+	if (position + size > SendArea.Size) start += SendArea.Size - position;
+	if (start + size - SendReleased > SendArea.Size) return false;
+	offset = start % SendArea.Size;
+	SendWritten = start + size;
+	return true;
+}
+
+bool udp_impl::PostRunLocked(const endpoint& to, std::span<const uint8_t> bytes, uint32_t segmentSize) noexcept {
+	sockaddr_storage address;
+	const socket_length length = ToSockaddr(to, Family, address);
+	if (length == 0) return false;
+	bool isSent = true;
+	// The socket cuts a request into SegmentSize datagrams: a run of that size leaves in one request per chunk.
+	const bool isSegmented = SegmentSize != 0 && segmentSize == SegmentSize;
+	const uint32_t chunk = SegmentedChunk(segmentSize);
+	size_t done = 0;
+	do {
+		const auto size = static_cast<uint32_t>((std::min)(bytes.size() - done, size_t{ chunk }));
+		const uint32_t requests = isSegmented || size == 0 ? 1 : (size + segmentSize - 1) / segmentSize;
+		uint64_t offset;
+		if (SendsOutstanding + requests > MaxSendsPosted || RecordsStarted - RecordsReleased >= MaxSendsPosted
+			|| !AllocateLocked(AddressStride + ((size + 15) & ~15u), offset)) {
+			isSent = false;
+			done += size;
+			continue;
+		}
+		std::memset(SendArea.Bytes + offset, 0, AddressStride);
+		std::memcpy(SendArea.Bytes + offset, &address, static_cast<size_t>(length));
+		std::memcpy(SendArea.Bytes + offset + AddressStride, bytes.data() + done, size);
+		send_record& record = SendRecords[RecordsStarted % MaxSendsPosted];
+		record = { SendWritten, 0 };
+		RIO_BUF remote = SendArea.Slice(offset, sizeof(SOCKADDR_INET));
+		const uint32_t piece = isSegmented ? size : segmentSize;
+		uint32_t sent = 0;
+		do {
+			RIO_BUF data = SendArea.Slice(offset + AddressStride + sent, (std::min)(piece, size - sent));
+			if (!Rio->RIOSendEx(Queue, &data, 1, nullptr, &remote, nullptr, nullptr, RIO_MSG_DEFER,
+				reinterpret_cast<PVOID>(static_cast<uintptr_t>(RecordsStarted)))) {
+				isSent = false;
+				break;
+			}
+			++record.Remaining;
+			++SendsOutstanding;
+			IsUncommitted = true;
+			sent += data.Length;
+		} while (sent < size);
+		++RecordsStarted;
+		done += size;
+	} while (done < bytes.size());
+	return isSent;
+}
+
+void udp_impl::CommitLocked() noexcept {
+	if (!IsUncommitted) return;
+	IsUncommitted = false;
+	Rio->RIOSendEx(Queue, nullptr, 0, nullptr, nullptr, nullptr, nullptr, RIO_MSG_COMMIT_ONLY, nullptr);
+}
+
+void udp_impl::PostPendingLocked() noexcept {
+	{
+		std::scoped_lock lock(PendingLock);
+		PendingRuns.swap(DrainingRuns);
+		PendingBytes.swap(DrainingBytes);
+		HasPending.store(false, std::memory_order_relaxed);
+	}
+	if (Socket != INVALID_SOCKET) {
+		size_t offset = 0;
+		for (const pending_run& run : DrainingRuns) {
+			PostRunLocked(run.To, { DrainingBytes.data() + offset, run.Size }, run.SegmentSize);
+			offset += run.Size;
+		}
+	}
+	DrainingRuns.clear();
+	DrainingBytes.clear();
+}
+
+void udp_impl::UnlockSending() noexcept {
+	for (uint32_t round = 0;; ++round) {
+		if (HasPending.load(std::memory_order_acquire)) {
+			if (round == MaxDrainRounds) {
+				// The senders keep this thread busy: the loop posts the rest, between its other events.
+				SendLock.unlock();
+				Loop->Wake();
+				return;
+			}
+			if (Socket != INVALID_SOCKET) ReapSendsLocked();
+			PostPendingLocked();
+			if (Socket != INVALID_SOCKET) CommitLocked();
+			continue;
+		}
+		SendLock.unlock();
+		// Against a thread handing sends over while this one leaves: either it takes the lock, or this one sees them.
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (!HasPending.load(std::memory_order_relaxed) || !SendLock.try_lock()) return;
+	}
+}
+
+bool udp_impl::SendRuns(std::span<const datagram_run> runs) noexcept {
+	for (const datagram_run& run : runs) {
+		if (run.SegmentSize == 0 || run.SegmentSize > MaxDatagramSize) return false;
+	}
+	if (!SendLock.try_lock()) {
+		// Another thread is posting: it posts these too before it leaves, so this one does not wait for its system call.
+		bool isHandedOver = false;
+		{
+			std::scoped_lock lock(PendingLock);
+			if (PendingBytes.size() < MaxPendingBytes) {
+				for (const datagram_run& run : runs) {
+					PendingRuns.push_back({ *run.To, run.SegmentSize, static_cast<uint32_t>(run.Bytes.size()) });
+					PendingBytes.insert(PendingBytes.end(), run.Bytes.begin(), run.Bytes.end());
+				}
+				HasPending.store(true, std::memory_order_relaxed);
+				isHandedOver = true;
+			}
+		}
+		if (isHandedOver) {
+			std::atomic_thread_fence(std::memory_order_seq_cst);
+			if (SendLock.try_lock()) UnlockSending();
+			return true;
+		}
+		SendLock.lock();
+	}
+	bool isSent = Socket != INVALID_SOCKET;
+	if (isSent) {
+		ReapSendsLocked();
+		if (HasPending.load(std::memory_order_acquire)) PostPendingLocked();
+		for (const datagram_run& run : runs) isSent = PostRunLocked(*run.To, run.Bytes, run.SegmentSize) && isSent;
+		CommitLocked();
+	}
+	UnlockSending();
+	return isSent;
+}
+#else
 static bool SendDatagram(native_socket socket, const sockaddr_storage& address, socket_length length,
 	std::span<const uint8_t> datagram) noexcept {
-#ifdef _WIN32
-	return sendto(socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
-		reinterpret_cast<const sockaddr*>(&address), length) == static_cast<int>(datagram.size());
-#else
 	return sendto(socket, datagram.data(), datagram.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&address), length)
 		== static_cast<ssize_t>(datagram.size());
-#endif
 }
 
 enum class segmented_result : uint8_t { SENT, DROPPED, UNSUPPORTED };
 
 static segmented_result SendSegmented(native_socket socket, const sockaddr_storage& address, socket_length length,
 	std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept {
-#ifdef _WIN32
-	WSABUF buffer{ static_cast<ULONG>(datagrams.size()), reinterpret_cast<char*>(const_cast<uint8_t*>(datagrams.data())) };
-	alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(DWORD))]{};
-	auto* option = reinterpret_cast<WSACMSGHDR*>(control);
-	option->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
-	option->cmsg_level = IPPROTO_UDP;
-	option->cmsg_type = UDP_SEND_MSG_SIZE;
-	const DWORD size = segmentSize;
-	std::memcpy(WSA_CMSG_DATA(option), &size, sizeof(size));
-	WSAMSG header{};
-	header.name = reinterpret_cast<sockaddr*>(const_cast<sockaddr_storage*>(&address));
-	header.namelen = length;
-	header.lpBuffers = &buffer;
-	header.dwBufferCount = 1;
-	header.Control = { sizeof(control), control };
-	DWORD sent = 0;
-	if (WSASendMsg(socket, &header, 0, &sent, nullptr, nullptr) == 0) {
-		return sent == datagrams.size() ? segmented_result::SENT : segmented_result::DROPPED;
-	}
-	const int error = WSAGetLastError();
-	const bool isUnsupported = error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAENOPROTOOPT;
-#else
 	iovec buffer{ const_cast<uint8_t*>(datagrams.data()), datagrams.size() };
 	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(uint16_t))]{};
 	msghdr header{};
@@ -1474,47 +1833,62 @@ static segmented_result SendSegmented(native_socket socket, const sockaddr_stora
 	const int error = errno;
 	// EIO: the route's device cannot checksum the segments.
 	const bool isUnsupported = error == EINVAL || error == EIO || error == ENOPROTOOPT || error == EOPNOTSUPP;
-#endif
 	return isUnsupported ? segmented_result::UNSUPPORTED : segmented_result::DROPPED;
 }
+
+bool udp_impl::SendRuns(std::span<const datagram_run> runs) noexcept {
+	if (Socket == InvalidSocket) return false;
+	bool isSent = true;
+	for (const datagram_run& run : runs) {
+		sockaddr_storage address;
+		const socket_length length = ToSockaddr(*run.To, Family, address);
+		if (length == 0 || run.SegmentSize == 0 || run.SegmentSize > MaxDatagramSize) {
+			isSent = false;
+			continue;
+		}
+		const uint32_t chunk = SegmentedChunk(run.SegmentSize);
+		size_t done = 0;
+		do {
+			const std::span<const uint8_t> bytes = run.Bytes.subspan(done, (std::min)(run.Bytes.size() - done, size_t{ chunk }));
+			done += bytes.size();
+			segmented_result result = segmented_result::UNSUPPORTED;
+			if (bytes.size() > run.SegmentSize && IsSegmenting.load(std::memory_order_relaxed)) {
+				result = SendSegmented(Socket, address, length, bytes, run.SegmentSize);
+				if (result == segmented_result::UNSUPPORTED) IsSegmenting.store(false, std::memory_order_relaxed);
+			}
+			if (result == segmented_result::SENT) continue;
+			if (result == segmented_result::DROPPED) {
+				isSent = false;
+				continue;
+			}
+			size_t sent = 0;
+			do {
+				const std::span<const uint8_t> datagram = bytes.subspan(sent, (std::min)(bytes.size() - sent, size_t{ run.SegmentSize }));
+				isSent = SendDatagram(Socket, address, length, datagram) && isSent;
+				sent += datagram.size();
+			} while (sent < bytes.size());
+		} while (done < run.Bytes.size());
+	}
+	return isSent;
+}
+#endif
 
 } // namespace detail
 
 bool udp_socket::SendTo(const endpoint& to, std::span<const uint8_t> datagram) noexcept {
-	const auto& self = static_cast<const detail::udp_impl&>(*this);
-	if (self.Socket == detail::InvalidSocket) return false;
-	sockaddr_storage address;
-	const detail::socket_length length = detail::ToSockaddr(to, self.Family, address);
-	if (length == 0) return false;
-	return detail::SendDatagram(self.Socket, address, length, datagram);
+	if (datagram.size() > MaxDatagramSize) return false;
+	const detail::datagram_run run{ &to, datagram, MaxDatagramSize };
+	return static_cast<detail::udp_impl&>(*this).SendRuns({ &run, 1 });
 }
 
 bool udp_socket::SendSegments(const endpoint& to, std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept {
-	if (segmentSize == 0) return false;
-	if (datagrams.size() <= segmentSize) return SendTo(to, datagrams);
-	auto& self = static_cast<detail::udp_impl&>(*this);
-	if (self.Socket == detail::InvalidSocket) return false;
-	sockaddr_storage address;
-	const detail::socket_length length = detail::ToSockaddr(to, self.Family, address);
-	if (length == 0) return false;
-
-	const bool isSegmentable = datagrams.size() <= MaxSegmentedSize && datagrams.size() <= size_t{ segmentSize } * MaxSegments;
-	if (isSegmentable && self.IsSegmenting.load(std::memory_order_relaxed)) {
-		switch (detail::SendSegmented(self.Socket, address, length, datagrams, segmentSize)) {
-			case detail::segmented_result::SENT: return true;
-			case detail::segmented_result::DROPPED: return false;
-			case detail::segmented_result::UNSUPPORTED: self.IsSegmenting.store(false, std::memory_order_relaxed); break;
-		}
-	}
-	bool isSent = true;
-	for (size_t offset = 0; offset < datagrams.size(); offset += segmentSize) {
-		const std::span<const uint8_t> datagram = datagrams.subspan(offset, (std::min)(datagrams.size() - offset, size_t{ segmentSize }));
-		isSent = detail::SendDatagram(self.Socket, address, length, datagram) && isSent;
-	}
-	return isSent;
+	if (segmentSize == 0 || segmentSize > MaxDatagramSize) return false;
+	const detail::datagram_run run{ &to, datagrams, segmentSize };
+	return static_cast<detail::udp_impl&>(*this).SendRuns({ &run, 1 });
 }
 
 bool udp_batch::Send(udp_socket& socket, const endpoint& to, std::span<const uint8_t> datagram) {
+	if (datagram.size() > MaxDatagramSize) return false;
 	if (m_Depth == 0 || datagram.empty()) return socket.SendTo(to, datagram);
 	const uint32_t size = static_cast<uint32_t>(datagram.size());
 	run* last = m_Runs.empty() ? nullptr : &m_Runs.back();
@@ -1528,10 +1902,17 @@ bool udp_batch::Send(udp_socket& socket, const endpoint& to, std::span<const uin
 }
 
 void udp_batch::SendRuns(std::span<const uint8_t> bytes, std::span<const run> runs) noexcept {
+	// Consecutive runs of one socket go in one call: on Windows one lock and one commit.
+	detail::datagram_run group[16];
 	size_t offset = 0;
-	for (const run& sent : runs) {
-		sent.Socket->SendSegments(sent.To, bytes.subspan(offset, sent.Size), sent.SegmentSize);
-		offset += sent.Size;
+	for (size_t index = 0; index < runs.size();) {
+		udp_socket* socket = runs[index].Socket;
+		size_t count = 0;
+		for (; index < runs.size() && runs[index].Socket == socket && count < std::size(group); ++index, ++count) {
+			group[count] = { &runs[index].To, bytes.subspan(offset, runs[index].Size), runs[index].SegmentSize };
+			offset += runs[index].Size;
+		}
+		static_cast<detail::udp_impl*>(socket)->SendRuns({ group, count });
 	}
 }
 
