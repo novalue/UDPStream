@@ -6,7 +6,8 @@
 //
 // UDP: every datagram received comes in a message_pool buffer, which the handler may keep (std::move) without a copy.
 // SendTo is a plain sendto, callable from any thread; a datagram that does not fit the socket buffer is dropped, as the
-// network would.
+// network would. SendSegments sends a run of datagrams of one size in one system call, which the system splits (USO on
+// Windows, GSO on Linux); udp_batch gathers such runs.
 //
 // TCP: the stream carries the same packets as UDP, one after the other: a packet is its header followed by PayloadSize
 // bytes, and is never larger than MaxDatagramSize. A connection sending anything else (wrong magic, packet too large) is
@@ -23,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "network_endpoint.h"
 #include "network_message.h"
@@ -56,14 +58,96 @@ enum class disconnect_reason : uint8_t {
 
 class udp_socket {
 public:
+	// Limits of one SendSegments call segmented by the system: Linux takes 64 segments, and the whole stays an IP datagram.
+	static constexpr uint32_t MaxSegments = 64;
+	static constexpr uint32_t MaxSegmentedSize = 63 << 10;
+
 	// False when the datagram could not be sent now (socket buffer full, unreachable address, socket closed).
 	bool SendTo(const endpoint& to, std::span<const uint8_t> datagram) noexcept;
+	// datagrams: one after the other, each segmentSize bytes but the last, which may be shorter. Sent in one system call
+	// within the limits above, one by one otherwise or where the system cannot segment them. False when any was not sent.
+	bool SendSegments(const endpoint& to, std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept;
 	// The address bound, with the port chosen by the system when 0 was asked.
 	const endpoint& Local() const noexcept;
 
 protected:
 	udp_socket() = default;
 	~udp_socket() = default;
+};
+
+// Gathers the datagrams sent within its scopes, so a run of them (the fragments of a large message) leaves in one
+// SendSegments when the outermost scope ends. Outside a scope, Send is a plain SendTo. Not thread-safe: its owner guards
+// it. The sockets it was given must outlive it.
+class udp_batch {
+	struct gathered;
+
+public:
+	class scope {
+	public:
+		explicit scope(udp_batch& batch) noexcept : m_Batch(batch) { ++batch.m_Depth; }
+		~scope() { if (--m_Batch.m_Depth == 0) m_Batch.Flush(); }
+		scope(const scope&) = delete;
+		scope& operator=(const scope&) = delete;
+
+	private:
+		udp_batch& m_Batch;
+	};
+
+	// Locks the batch's owner and opens a scope: what it gathers leaves after the unlock, so the other threads waiting for
+	// the lock do not wait for the system calls too. The datagrams of two threads may then leave in either order, as the
+	// network may deliver them.
+	template <typename LOCK_T>
+	class locked_scope {
+	public:
+		locked_scope(LOCK_T& lock, udp_batch& batch) : m_Lock(lock), m_Batch(batch) {
+			lock.lock();
+			++batch.m_Depth;
+		}
+		~locked_scope() {
+			if (--m_Batch.m_Depth != 0 || m_Batch.m_Runs.empty()) {
+				m_Lock.unlock();
+				return;
+			}
+			gathered taken = m_Batch.Take();
+			m_Lock.unlock();
+			SendTaken(taken);
+		}
+		locked_scope(const locked_scope&) = delete;
+		locked_scope& operator=(const locked_scope&) = delete;
+
+	private:
+		LOCK_T& m_Lock;
+		udp_batch& m_Batch;
+	};
+
+	// Within a scope, true once gathered: it joins the last run unless it cannot (another socket or address, larger than
+	// the run's first, after a shorter one, or the limits reached), and starts a new one then.
+	bool Send(udp_socket& socket, const endpoint& to, std::span<const uint8_t> datagram);
+
+private:
+	struct run {
+		udp_socket* Socket;
+		endpoint To;
+		uint32_t SegmentSize;
+		uint32_t Size;
+	};
+	struct gathered {
+		std::vector<uint8_t> Bytes;
+		std::vector<run> Runs;
+	};
+
+	void Flush() noexcept;
+	// Swaps what is gathered with the calling thread's spare buffers, so neither allocates once grown.
+	gathered Take() noexcept;
+	static void SendTaken(gathered& taken) noexcept;
+	static void SendRuns(std::span<const uint8_t> bytes, std::span<const run> runs) noexcept;
+	static gathered& Spare() noexcept;
+
+	static constexpr size_t MaxSpareSize = 256 << 10;
+
+	std::vector<uint8_t> m_Bytes;
+	std::vector<run> m_Runs;
+	uint32_t m_Depth = 0;
 };
 
 class tcp_listener {

@@ -118,6 +118,8 @@ struct client_core final : io_handler, link_host {
 	uint32_t Reconnects = 0;
 	// While Poll makes handler calls: the messages they send are packed, and sent when Poll returns.
 	bool IsCorked = false;
+	// The datagrams sent under Lock: they leave together once it is released.
+	udp_batch Batch;
 
 	// I/O thread only.
 	uint64_t NextTickUs = 0;
@@ -223,7 +225,7 @@ void client_core::Disconnect() {
 }
 
 bool client_core::Send(data_type type, std::span<const uint8_t> data, bool isFlushed) {
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	if (!Link) return false;
 	const uint64_t nowUs = NowUs();
 	isFlushed = isFlushed && !IsCorked;
@@ -231,7 +233,7 @@ bool client_core::Send(data_type type, std::span<const uint8_t> data, bool isFlu
 }
 
 bool client_core::Flush() {
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	if (!Link) return false;
 	Link->Flush(NowUs());
 	return true;
@@ -263,7 +265,7 @@ uint32_t client_core::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {
 		++calls;
 	}
 	if (calls != 0) {
-		std::scoped_lock lock(Lock);
+		const udp_batch::locked_scope sending(Lock, Batch);
 		IsCorked = false;
 		if (Link) Link->Flush(NowUs());
 	}
@@ -347,7 +349,7 @@ void client_core::PushMessage(message& received) {
 
 void client_core::SendRaw(std::span<const uint8_t> datagram, packet_contents contents) {
 	if (Config.Transport == transport_type::UDP) {
-		if (Udp) Udp->SendTo(Config.ServerAddress, datagram);
+		if (Udp) Batch.Send(*Udp, Config.ServerAddress, datagram);
 	}
 	else if (Tcp) {
 		Tcp->Send(datagram, contents);
@@ -472,12 +474,12 @@ void client_core::SendHandshake(uint64_t nowUs) {
 }
 
 void client_core::FlushAck() {
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	if (Link) Link->FlushAck(NowUs());
 }
 
 void client_core::Tick() {
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	// Read under Lock: an application call may have used a later time.
 	const uint64_t nowUs = NowUs();
 	switch (Phase) {
@@ -517,7 +519,7 @@ void client_core::Tick() {
 }
 
 void client_core::Receive(message& datagram, tcp_connection* connection) {
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	// Over TCP, only the current connection speaks for the server.
 	if (connection != Tcp.get()) return;
 	const uint64_t nowUs = NowUs();

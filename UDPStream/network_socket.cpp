@@ -23,16 +23,26 @@
 #include <mstcpip.h>
 #include <windows.h>
 #pragma comment(lib, "ws2_32.lib")
+#ifndef UDP_SEND_MSG_SIZE
+#define UDP_SEND_MSG_SIZE 2
+#endif
 #else
 #include <cerrno>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netinet/udp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 #endif
 
 namespace net {
@@ -358,6 +368,8 @@ struct udp_impl final : udp_socket {
 	native_socket Socket;
 	int Family;
 	endpoint LocalAddress;
+	// Cleared once the system refused to segment: SendSegments sends one by one from then on.
+	std::atomic<bool> IsSegmenting{ true };
 #ifdef _WIN32
 	std::vector<std::unique_ptr<udp_receive>> Receives;
 #else
@@ -1404,19 +1416,155 @@ void io_loop::Wake() noexcept { m_State->Wake(); }
 
 int io_loop::LastError() const noexcept { return m_State->Error; }
 
+namespace detail {
+
+static bool SendDatagram(native_socket socket, const sockaddr_storage& address, socket_length length,
+	std::span<const uint8_t> datagram) noexcept {
+#ifdef _WIN32
+	return sendto(socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
+		reinterpret_cast<const sockaddr*>(&address), length) == static_cast<int>(datagram.size());
+#else
+	return sendto(socket, datagram.data(), datagram.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&address), length)
+		== static_cast<ssize_t>(datagram.size());
+#endif
+}
+
+enum class segmented_result : uint8_t { SENT, DROPPED, UNSUPPORTED };
+
+static segmented_result SendSegmented(native_socket socket, const sockaddr_storage& address, socket_length length,
+	std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept {
+#ifdef _WIN32
+	WSABUF buffer{ static_cast<ULONG>(datagrams.size()), reinterpret_cast<char*>(const_cast<uint8_t*>(datagrams.data())) };
+	alignas(WSACMSGHDR) char control[WSA_CMSG_SPACE(sizeof(DWORD))]{};
+	auto* option = reinterpret_cast<WSACMSGHDR*>(control);
+	option->cmsg_len = WSA_CMSG_LEN(sizeof(DWORD));
+	option->cmsg_level = IPPROTO_UDP;
+	option->cmsg_type = UDP_SEND_MSG_SIZE;
+	const DWORD size = segmentSize;
+	std::memcpy(WSA_CMSG_DATA(option), &size, sizeof(size));
+	WSAMSG header{};
+	header.name = reinterpret_cast<sockaddr*>(const_cast<sockaddr_storage*>(&address));
+	header.namelen = length;
+	header.lpBuffers = &buffer;
+	header.dwBufferCount = 1;
+	header.Control = { sizeof(control), control };
+	DWORD sent = 0;
+	if (WSASendMsg(socket, &header, 0, &sent, nullptr, nullptr) == 0) {
+		return sent == datagrams.size() ? segmented_result::SENT : segmented_result::DROPPED;
+	}
+	const int error = WSAGetLastError();
+	const bool isUnsupported = error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAENOPROTOOPT;
+#else
+	iovec buffer{ const_cast<uint8_t*>(datagrams.data()), datagrams.size() };
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(uint16_t))]{};
+	msghdr header{};
+	header.msg_name = const_cast<sockaddr_storage*>(&address);
+	header.msg_namelen = length;
+	header.msg_iov = &buffer;
+	header.msg_iovlen = 1;
+	header.msg_control = control;
+	header.msg_controllen = sizeof(control);
+	cmsghdr* option = CMSG_FIRSTHDR(&header);
+	option->cmsg_level = SOL_UDP;
+	option->cmsg_type = UDP_SEGMENT;
+	option->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+	const uint16_t size = static_cast<uint16_t>(segmentSize);
+	std::memcpy(CMSG_DATA(option), &size, sizeof(size));
+	if (sendmsg(socket, &header, MSG_NOSIGNAL) == static_cast<ssize_t>(datagrams.size())) return segmented_result::SENT;
+	const int error = errno;
+	// EIO: the route's device cannot checksum the segments.
+	const bool isUnsupported = error == EINVAL || error == EIO || error == ENOPROTOOPT || error == EOPNOTSUPP;
+#endif
+	return isUnsupported ? segmented_result::UNSUPPORTED : segmented_result::DROPPED;
+}
+
+} // namespace detail
+
 bool udp_socket::SendTo(const endpoint& to, std::span<const uint8_t> datagram) noexcept {
 	const auto& self = static_cast<const detail::udp_impl&>(*this);
 	if (self.Socket == detail::InvalidSocket) return false;
 	sockaddr_storage address;
 	const detail::socket_length length = detail::ToSockaddr(to, self.Family, address);
 	if (length == 0) return false;
-#ifdef _WIN32
-	return sendto(self.Socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
-		reinterpret_cast<const sockaddr*>(&address), length) == static_cast<int>(datagram.size());
-#else
-	return sendto(self.Socket, datagram.data(), datagram.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&address), length)
-		== static_cast<ssize_t>(datagram.size());
-#endif
+	return detail::SendDatagram(self.Socket, address, length, datagram);
+}
+
+bool udp_socket::SendSegments(const endpoint& to, std::span<const uint8_t> datagrams, uint32_t segmentSize) noexcept {
+	if (segmentSize == 0) return false;
+	if (datagrams.size() <= segmentSize) return SendTo(to, datagrams);
+	auto& self = static_cast<detail::udp_impl&>(*this);
+	if (self.Socket == detail::InvalidSocket) return false;
+	sockaddr_storage address;
+	const detail::socket_length length = detail::ToSockaddr(to, self.Family, address);
+	if (length == 0) return false;
+
+	const bool isSegmentable = datagrams.size() <= MaxSegmentedSize && datagrams.size() <= size_t{ segmentSize } * MaxSegments;
+	if (isSegmentable && self.IsSegmenting.load(std::memory_order_relaxed)) {
+		switch (detail::SendSegmented(self.Socket, address, length, datagrams, segmentSize)) {
+			case detail::segmented_result::SENT: return true;
+			case detail::segmented_result::DROPPED: return false;
+			case detail::segmented_result::UNSUPPORTED: self.IsSegmenting.store(false, std::memory_order_relaxed); break;
+		}
+	}
+	bool isSent = true;
+	for (size_t offset = 0; offset < datagrams.size(); offset += segmentSize) {
+		const std::span<const uint8_t> datagram = datagrams.subspan(offset, (std::min)(datagrams.size() - offset, size_t{ segmentSize }));
+		isSent = detail::SendDatagram(self.Socket, address, length, datagram) && isSent;
+	}
+	return isSent;
+}
+
+bool udp_batch::Send(udp_socket& socket, const endpoint& to, std::span<const uint8_t> datagram) {
+	if (m_Depth == 0 || datagram.empty()) return socket.SendTo(to, datagram);
+	const uint32_t size = static_cast<uint32_t>(datagram.size());
+	run* last = m_Runs.empty() ? nullptr : &m_Runs.back();
+	const bool isJoining = last && &socket == last->Socket && to == last->To && size <= last->SegmentSize
+		&& last->Size % last->SegmentSize == 0 && last->Size / last->SegmentSize < udp_socket::MaxSegments
+		&& last->Size + size <= udp_socket::MaxSegmentedSize;
+	if (isJoining) last->Size += size;
+	else m_Runs.push_back({ &socket, to, size, size });
+	m_Bytes.insert(m_Bytes.end(), datagram.begin(), datagram.end());
+	return true;
+}
+
+void udp_batch::SendRuns(std::span<const uint8_t> bytes, std::span<const run> runs) noexcept {
+	size_t offset = 0;
+	for (const run& sent : runs) {
+		sent.Socket->SendSegments(sent.To, bytes.subspan(offset, sent.Size), sent.SegmentSize);
+		offset += sent.Size;
+	}
+}
+
+void udp_batch::Flush() noexcept {
+	SendRuns(m_Bytes, m_Runs);
+	m_Bytes.clear();
+	m_Runs.clear();
+}
+
+udp_batch::gathered& udp_batch::Spare() noexcept {
+	thread_local gathered spare;
+	return spare;
+}
+
+udp_batch::gathered udp_batch::Take() noexcept {
+	gathered& spare = Spare();
+	gathered taken;
+	taken.Bytes.swap(m_Bytes);
+	taken.Runs.swap(m_Runs);
+	m_Bytes.swap(spare.Bytes);
+	m_Runs.swap(spare.Runs);
+	return taken;
+}
+
+void udp_batch::SendTaken(gathered& taken) noexcept {
+	SendRuns(taken.Bytes, taken.Runs);
+	// A burst (Tick resending a window) is not kept.
+	if (taken.Bytes.capacity() > MaxSpareSize) return;
+	taken.Bytes.clear();
+	taken.Runs.clear();
+	gathered& spare = Spare();
+	spare.Bytes.swap(taken.Bytes);
+	spare.Runs.swap(taken.Runs);
 }
 
 const endpoint& udp_socket::Local() const noexcept { return static_cast<const detail::udp_impl&>(*this).LocalAddress; }

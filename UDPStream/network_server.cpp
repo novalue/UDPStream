@@ -115,6 +115,8 @@ struct session_entry final : work_item, server_session_host, std::enable_shared_
 	bool IsAbandoned = false;
 	// While the handler runs: the messages it sends are packed, and written when it returns.
 	bool IsCorked = false;
+	// Under Lock, UDP only: the datagrams sent under it leave together once it is released.
+	udp_batch Batch;
 
 	// Worker only (the entry runs on one thread at a time).
 	std::unique_ptr<handshake_job> Handshake;
@@ -337,7 +339,7 @@ bool session_entry::Run() {
 	}
 	Dispatching.clear();
 
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	// With more to run, only the answers: the acknowledgements wait for the next answers.
 	if (Session && !IsClosed) {
 		if (Events.empty()) Session->Link().FlushAck(NowUs());
@@ -383,7 +385,7 @@ void session_entry::ReceiveQueued() {
 	for (received_packet& packet : Receiving) {
 		if (packet.Closing == close_reason::NONE) packet.Unsealed = session->Link().Unseal(packet.Header, packet.Datagram);
 	}
-	std::scoped_lock lock(Lock);
+	const udp_batch::locked_scope sending(Lock, Batch);
 	const uint64_t nowUs = NowUs();
 	for (received_packet& packet : Receiving) {
 		if (packet.Closing != close_reason::NONE) {
@@ -444,7 +446,7 @@ void session_entry::RunHandshake() {
 }
 
 void session_entry::SendDatagram(server_session&, const endpoint& to, std::span<const uint8_t> datagram, packet_contents contents) {
-	if (Transport == transport_type::UDP) Server.Udp->SendTo(to, datagram);
+	if (Transport == transport_type::UDP) Batch.Send(*Server.Udp, to, datagram);
 	else Connection->Send(datagram, contents, !IsCorked);
 }
 
@@ -617,7 +619,7 @@ void server_state::Tick(uint64_t nowUs) {
 		session_entry& entry = *Active[index];
 		bool isClosed;
 		{
-			std::scoped_lock lock(entry.Lock);
+			const udp_batch::locked_scope sending(entry.Lock, entry.Batch);
 			if (entry.Session && !entry.IsClosed) entry.Session->Tick(nowUs);
 			isClosed = entry.IsClosed;
 		}
@@ -936,7 +938,7 @@ bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> da
 	if (!isSendable) return false;
 	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
 	if (!entry) return false;
-	std::scoped_lock lock(entry->Lock);
+	const udp_batch::locked_scope sending(entry->Lock, entry->Batch);
 	if (!entry->Session) return false;
 	const session_state state = entry->Session->State();
 	if (state != session_state::CONNECTED && state != session_state::MIGRATING) return false;
@@ -949,7 +951,7 @@ bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> da
 bool server::Flush(uint32_t clientId) {
 	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
 	if (!entry) return false;
-	std::scoped_lock lock(entry->Lock);
+	const udp_batch::locked_scope sending(entry->Lock, entry->Batch);
 	if (!entry->Session || entry->Session->State() == session_state::CLOSED) return false;
 	entry->Session->Link().Flush(NowUs());
 	return true;
