@@ -4,7 +4,9 @@
 // what the server sends to the application through a client_handler.
 //
 // The server is known by its identity key, given in the configuration: the CHALLENGE must be signed by it, so no one can
-// pose as the server. The credentials are sent encrypted, with keys only the client and that server know.
+// pose as the server. The credentials are sent encrypted, with keys only the client and that server know. A client not
+// given the key may trust the first identity that answers (TrustAnyIdentity), and pin it from then on: the application
+// reads it from ServerIdentity() and gives it next time.
 //
 // Threads: the I/O thread (the client's own when IoThread, or the application's calling RunIo) receives the packets,
 // runs the handshake and ticks the session. The handler is called by Poll, on the thread calling it, in order:
@@ -63,8 +65,11 @@ struct client_config {
 	session_config Session;
 	io_config Io;
 	endpoint ServerAddress;
-	// Required: the public key of the server's identity, as server::IdentityKey() gives it.
+	// Required, unless TrustAnyIdentity: the public key of the server's identity, as server::IdentityKey() gives it.
 	crypto::public_key ServerIdentity{};
+	// Without ServerIdentity: the identity signing the first CHALLENGE is taken, and pinned for the client's lifetime. Whoever
+	// answers first is trusted, an impostor included: for a first contact, whose key the application then keeps.
+	bool TrustAnyIdentity = false;
 	transport_type Transport = transport_type::UDP;
 	// Where the UDP socket binds; left invalid, any address of the server's family and a port chosen by the system.
 	endpoint LocalAddress;
@@ -85,7 +90,7 @@ struct client_config {
 		for (const uint8_t byte : ServerIdentity) hasIdentity |= byte != 0;
 		const bool isLocalUsable = !LocalAddress.IsValid() || LocalAddress.Family == ServerAddress.Family;
 		// UDP resends the AUTH before the attempt times out: only a repeated AUTH gets PENDING.
-		return Session.IsValid() && Io.IsValid() && ServerAddress.IsValid() && ServerAddress.Port != 0 && hasIdentity
+		return Session.IsValid() && Io.IsValid() && ServerAddress.IsValid() && ServerAddress.Port != 0 && (hasIdentity || TrustAnyIdentity)
 			&& isLocalUsable && TickIntervalMs > 0 && HandshakeResendMs > 0 && HandshakeResendMs < Session.HandshakeTimeoutMs
 			&& PoolMemoryLimit >= MaxDatagramSize;
 	}
@@ -106,6 +111,9 @@ struct client_stats {
 	uint64_t MessagesDropped = 0;
 	// Sessions made again after a loss.
 	uint32_t Reconnects = 0;
+	// CHALLENGEs signed by another identity than the pinned one: another server answers at the address, or someone poses
+	// as it. They are ignored, so the attempt ends UNREACHABLE unless the right server answers too.
+	uint32_t IdentityMismatches = 0;
 };
 
 namespace detail {
@@ -151,6 +159,8 @@ public:
 	// Of the current session, 0 when not connected.
 	uint32_t ClientId() const noexcept;
 	client_stats Stats() const noexcept;
+	// The identity the client pins: ServerIdentity, or the one taken under TrustAnyIdentity; zero until then.
+	crypto::public_key ServerIdentity() const noexcept;
 	// The system's error code of the last socket that failed to open.
 	int LastError() const noexcept;
 

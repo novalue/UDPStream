@@ -809,6 +809,7 @@ void server_state::ReceiveHello(transport_type transport, const endpoint& from, 
 	challenge.CookieLifetimeMs = Config.CookieLifetimeMs;
 	std::memcpy(challenge.ServerKey, CurrentPeriod.Exchange.Public.data(), PublicKeySize);
 	std::memcpy(challenge.ServerKeySignature, CurrentPeriod.Signature.data(), KeySignatureSize);
+	std::memcpy(challenge.ServerIdentity, Identity.Public().data(), PublicKeySize);
 	Reply(transport, from, connection, header, data_type::AUTH, BytesOf(challenge));
 }
 

@@ -72,7 +72,10 @@ struct client_core final : io_handler, link_host {
 	client_core(client& owner, client_handler& handler, const client_config& config)
 		: Owner(owner), Handler(handler), Config(config),
 		  Pool(config.PoolMemoryLimit, (std::max)(config.Session.MaxMessageSize, MaxDatagramSize)),
-		  Loop(*this, Pool, config.Io) {}
+		  Loop(*this, Pool, config.Io) {
+		Identity = config.ServerIdentity;
+		for (const uint8_t byte : Identity) HasIdentity |= byte != 0;
+	}
 
 	client& Owner;
 	client_handler& Handler;
@@ -108,6 +111,10 @@ struct client_core final : io_handler, link_host {
 	uint64_t NextResendUs = 0;
 	uint64_t ResendDelayUs = 0;
 	crypto::session_keys Keys;
+	// The identity CHALLENGEs must be signed by: the configured one, or the first one taken under TrustAnyIdentity.
+	crypto::public_key Identity{};
+	bool HasIdentity = false;
+	uint32_t IdentityMismatches = 0;
 	// The HELLO or AUTH being resent.
 	std::array<uint8_t, MaxDatagramSize> HandshakeDatagram{};
 	uint32_t HandshakeSize = 0;
@@ -148,6 +155,7 @@ struct client_core final : io_handler, link_host {
 	uint32_t Poll(uint32_t maxCalls, uint32_t maxWaitMs);
 	uint32_t RunIo(uint32_t maxWaitMs);
 	client_stats Stats();
+	crypto::public_key ServerIdentity();
 	void Shutdown();
 
 	// --- under Lock ---
@@ -306,7 +314,13 @@ client_stats client_core::Stats() {
 	}
 	stats.MessagesDropped = MessagesDropped.load(std::memory_order_relaxed);
 	stats.Reconnects = Reconnects;
+	stats.IdentityMismatches = IdentityMismatches;
 	return stats;
+}
+
+crypto::public_key client_core::ServerIdentity() {
+	std::scoped_lock lock(Lock);
+	return HasIdentity ? Identity : crypto::public_key{};
 }
 
 void client_core::Shutdown() {
@@ -587,12 +601,19 @@ void client_core::ReceiveHandshake(const packet_header& header, std::span<const 
 void client_core::ReceiveChallenge(std::span<const uint8_t> payload, uint64_t nowUs) {
 	challenge_payload challenge;
 	if (payload.size() != sizeof(challenge_payload) || !ReadPayload(payload, challenge) || challenge.CookieLifetimeMs == 0) return;
-	// Signed by the identity the client pinned, or not from its server: someone else's answer is ignored, the real one may
-	// still come.
+	// Signed by the identity it carries, and that one pinned: someone else's answer is ignored, the real one may still come.
+	crypto::public_key identity;
+	std::memcpy(identity.data(), challenge.ServerIdentity, PublicKeySize);
 	crypto::signature signature;
 	std::memcpy(signature.data(), challenge.ServerKeySignature, KeySignatureSize);
 	const period_key_message signedMessage = PeriodKeyMessage(challenge.ServerKey);
-	if (!crypto::Verify(signature, Config.ServerIdentity, signedMessage)) return;
+	if (!crypto::Verify(signature, identity, signedMessage)) return;
+	if (HasIdentity && identity != Identity) {
+		++IdentityMismatches;
+		return;
+	}
+	Identity = identity;
+	HasIdentity = true;
 
 	crypto::public_key serverKey;
 	std::memcpy(serverKey.data(), challenge.ServerKey, PublicKeySize);
@@ -764,6 +785,10 @@ uint32_t client::ClientId() const noexcept {
 
 client_stats client::Stats() const noexcept {
 	return m_State->Stats();
+}
+
+crypto::public_key client::ServerIdentity() const noexcept {
+	return m_State->ServerIdentity();
 }
 
 int client::LastError() const noexcept {

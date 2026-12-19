@@ -81,19 +81,7 @@ target_sources(nvnet_tools INTERFACE FILE_SET HEADERS BASE_DIRS ${NVNET_SOURCE_D
 	${NVNET_SOURCE_DIR}/Tools/type_set.h
 	${NVNET_SOURCE_DIR}/Tools/type_string.h)
 
-if(WIN32)
-	# The application's front of the server and client, and the Win32 application on it.
-	add_library(nvnet_facade STATIC
-		${NVNET_SOURCE_DIR}/NetWork.cpp
-		${NVNET_SOURCE_DIR}/NetWork.h)
-	target_link_libraries(nvnet_facade PUBLIC nvnet nvnet_tools PRIVATE nvnet_warnings)
-
-	add_executable(nvnet_win32 WIN32
-		${NVNET_SOURCE_DIR}/Main.cpp
-		${NVNET_SOURCE_DIR}/Main.h)
-	target_compile_definitions(nvnet_win32 PRIVATE _MBCS)
-	target_link_libraries(nvnet_win32 PRIVATE nvnet_facade)
-endif()
+add_subdirectory(App)
 
 if(NVNET_BUILD_TESTS)
 	enable_testing()

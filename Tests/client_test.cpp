@@ -432,6 +432,41 @@ static void TestWrongKey(transport_type transport) {
 	CHECK(handler.Calls() == "D" && handler.Last('D')->Reason == close_reason::UNREACHABLE);
 	CHECK(serverHandler.LastAuthenticated == 0);
 	CHECK(peer.State() == client_state::DISCONNECTED);
+	CHECK(peer.Stats().IdentityMismatches > 0 && peer.ServerIdentity() == config.ServerIdentity);
+}
+
+// Without a key the client takes the first server's, then holds to it: another identity behind the same address is refused.
+static void TestTrustFirst(transport_type transport) {
+	std::printf("TrustFirst %s\n", Name(transport));
+	test_server_handler firstHandler;
+	server first(firstHandler, g_Identity, MakeServerConfig());
+	CHECK(first.Start());
+	test_server_handler secondHandler;
+	server second(secondHandler, crypto::identity_key::Generate(), MakeServerConfig());
+	CHECK(second.Start());
+
+	relay path(first.UdpAddress(), first.TcpAddress());
+	test_client_handler handler;
+	client_config config = MakeClientConfig(transport == transport_type::UDP ? path.UdpAddress() : path.TcpAddress(), transport);
+	config.ServerIdentity = {};
+	config.ReconnectTimeoutMs = 1500;
+	{
+		client unpinned(handler, config);
+		CHECK(!unpinned.Connect(Bytes("x")) && unpinned.ServerIdentity() == crypto::public_key{});
+	}
+
+	config.TrustAnyIdentity = true;
+	client trusting(handler, config);
+	CHECK(trusting.Connect(Bytes("newcomer")));
+	CHECK(PollUntil(trusting, config, [&] { return handler.Calls() == "C"; }));
+	CHECK(trusting.ServerIdentity() == g_Identity.Public() && trusting.Stats().IdentityMismatches == 0);
+
+	path.SetTargets(second.UdpAddress(), second.TcpAddress());
+	if (transport == transport_type::TCP) path.Cut();
+	CHECK(PollUntil(trusting, config, [&] { return handler.HasFinal(); }, 6000));
+	CHECK(handler.Calls() == "CDD" && trusting.State() == client_state::DISCONNECTED);
+	CHECK(trusting.Stats().IdentityMismatches > 0 && trusting.ServerIdentity() == g_Identity.Public());
+	CHECK(secondHandler.LastAuthenticated == 0);
 }
 
 static void TestNoServer(transport_type transport) {
@@ -850,6 +885,7 @@ int main() {
 		TestEcho(transport, true);
 		TestEcho(transport, false);
 		TestWrongKey(transport);
+		TestTrustFirst(transport);
 		TestNoServer(transport);
 		TestReject(transport);
 		TestFull(transport);

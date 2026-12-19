@@ -1,0 +1,253 @@
+#include "app_host.h"
+
+#include "app_traffic.h"
+
+namespace app {
+
+std::string MakeCredentials(const std::string& name, const std::string& password) {
+	return name + '\n' + password;
+}
+
+// Time taken does not depend on where they differ.
+static bool SameText(std::string_view left, std::string_view right) noexcept {
+	uint8_t difference = left.size() == right.size() ? 0 : 1;
+	const size_t size = left.size() < right.size() ? left.size() : right.size();
+	for (size_t index = 0; index < size; ++index) difference |= static_cast<uint8_t>(left[index] ^ right[index]);
+	return difference == 0;
+}
+
+host::~host() {
+	Stop();
+}
+
+bool host::Start(const host_config& config, const net::crypto::identity_key& identity, std::string& error) {
+	error.clear();
+	if (m_Server) {
+		error = "the server runs already";
+		return false;
+	}
+	if (!config.IsUdp && !config.IsTcp) {
+		error = "neither UDP nor TCP is enabled";
+		return false;
+	}
+	int resolveError = 0;
+	const net::endpoint address = net::Resolve(config.BindHost, config.Port, net::ip_family::NONE, resolveError);
+	if (!address.IsValid()) {
+		error = "cannot resolve " + config.BindHost + " (error " + std::to_string(resolveError) + ")";
+		return false;
+	}
+
+	net::server_config serverConfig;
+	if (config.IsUdp) serverConfig.UdpAddress = address;
+	if (config.IsTcp) serverConfig.TcpAddress = address;
+	serverConfig.Workers.Threads = config.Workers;
+	serverConfig.MaxSessions = config.MaxClients;
+	m_Config = config;
+	m_Server = std::make_unique<net::server>(*this, identity, serverConfig);
+	if (!m_Server->Start()) {
+		error = "cannot open the server's sockets on " + address.ToString() + " (error " + std::to_string(m_Server->LastError()) + ")";
+		m_Server.reset();
+		return false;
+	}
+
+	m_StartUs = net::NowUs();
+	{
+		std::scoped_lock lock(m_Lock);
+		m_Total.Clear();
+	}
+	m_IsStopping = false;
+	m_Sampler = std::thread([this] { RunSampler(); });
+
+	std::string text = "server started:";
+	if (config.IsUdp) text += " UDP " + m_Server->UdpAddress().ToString();
+	if (config.IsTcp) text += " TCP " + m_Server->TcpAddress().ToString();
+	m_Log.Add(std::move(text));
+	return true;
+}
+
+void host::Stop() {
+	if (!m_Server) return;
+	{
+		std::scoped_lock lock(m_StopLock);
+		m_IsStopping = true;
+	}
+	m_StopSignal.notify_all();
+	if (m_Sampler.joinable()) m_Sampler.join();
+	m_Server->Stop();
+	m_Server.reset();
+	{
+		std::scoped_lock lock(m_Lock);
+		m_Peers.clear();
+	}
+	m_Log.Add("server stopped");
+}
+
+net::endpoint host::UdpAddress() const noexcept {
+	return m_Server ? m_Server->UdpAddress() : net::endpoint{};
+}
+
+net::endpoint host::TcpAddress() const noexcept {
+	return m_Server ? m_Server->TcpAddress() : net::endpoint{};
+}
+
+net::crypto::public_key host::IdentityKey() const noexcept {
+	return m_Server ? m_Server->IdentityKey() : net::crypto::public_key{};
+}
+
+net::server_stats host::Stats() const noexcept {
+	return m_Server ? m_Server->Stats() : net::server_stats{};
+}
+
+void host::Peers(std::vector<peer_info>& output) const {
+	output.clear();
+	std::scoped_lock lock(m_Lock);
+	for (const auto& [clientId, value] : m_Peers) {
+		if (value.IsConnected) output.push_back(value.Info);
+	}
+}
+
+bool host::PeerHistory(uint32_t clientId, std::vector<sample>& output) const {
+	std::scoped_lock lock(m_Lock);
+	const auto found = m_Peers.find(clientId);
+	if (found == m_Peers.end()) return false;
+	found->second.History.CopyTo(output);
+	return true;
+}
+
+void host::TotalHistory(std::vector<sample>& output) const {
+	std::scoped_lock lock(m_Lock);
+	m_Total.CopyTo(output);
+}
+
+bool host::Kick(uint32_t clientId) {
+	return m_Server && m_Server->Disconnect(clientId, net::close_reason::KICKED);
+}
+
+void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth_request& request) {
+	const std::string_view credentials(reinterpret_cast<const char*>(request.Credentials.data()), request.Credentials.size());
+	const size_t separator = credentials.find('\n');
+	const std::string_view name = credentials.substr(0, separator);
+	const std::string_view password = separator == std::string_view::npos ? std::string_view{} : credentials.substr(separator + 1);
+	const std::string shownName = name.empty() ? "client " + std::to_string(clientId) : std::string(name);
+	const char* transport = request.Transport == net::transport_type::UDP ? "UDP" : "TCP";
+
+	if (!m_Config.Password.empty() && !SameText(password, m_Config.Password)) {
+		m_Log.Add(shownName + " (" + request.Address.ToString() + ", " + transport + ") refused: wrong password");
+		owner.Reject(clientId, net::close_reason::AUTH_REJECTED);
+		return;
+	}
+	{
+		std::scoped_lock lock(m_Lock);
+		peer& entry = m_Peers[clientId];
+		entry.Info.ClientId = clientId;
+		entry.Info.Name = shownName;
+		entry.Info.Address = request.Address;
+		entry.Info.Transport = request.Transport;
+	}
+	owner.Accept(clientId);
+}
+
+void host::OnConnected(net::server&, uint32_t clientId) {
+	std::string text;
+	{
+		std::scoped_lock lock(m_Lock);
+		const auto found = m_Peers.find(clientId);
+		if (found == m_Peers.end()) return;
+		found->second.IsConnected = true;
+		found->second.Info.ConnectedUs = net::NowUs();
+		const peer_info& info = found->second.Info;
+		text = info.Name + " joined from " + info.Address.ToString() + (info.Transport == net::transport_type::UDP ? " over UDP" : " over TCP");
+	}
+	m_Log.Add(std::move(text));
+}
+
+void host::OnMessage(net::server& owner, uint32_t clientId, net::message& received) {
+	StampEcho(received.Data(), net::NowUs());
+	owner.Send(clientId, received.Info.Type, received.Data(), false);
+}
+
+void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason reason) {
+	std::string text;
+	{
+		std::scoped_lock lock(m_Lock);
+		const auto found = m_Peers.find(clientId);
+		if (found == m_Peers.end()) return;
+		if (found->second.IsConnected) text = found->second.Info.Name + " left: " + std::string(net::NameOf(reason));
+		m_Peers.erase(found);
+	}
+	if (!text.empty()) m_Log.Add(std::move(text));
+}
+
+void host::RunSampler() {
+	std::vector<uint32_t> clientIds;
+	std::vector<net::session_stats> stats;
+	uint64_t nextUs = net::NowUs() + SampleIntervalUs;
+	for (;;) {
+		{
+			std::unique_lock lock(m_StopLock);
+			const uint64_t nowUs = net::NowUs();
+			const uint64_t waitUs = nextUs > nowUs ? nextUs - nowUs : 0;
+			if (m_StopSignal.wait_for(lock, std::chrono::microseconds(waitUs), [this] { return m_IsStopping; })) return;
+		}
+		const uint64_t nowUs = net::NowUs();
+		nextUs += SampleIntervalUs;
+		if (nextUs <= nowUs) nextUs = nowUs + SampleIntervalUs;
+
+		clientIds.clear();
+		{
+			std::scoped_lock lock(m_Lock);
+			for (const auto& [clientId, value] : m_Peers) {
+				if (value.IsConnected) clientIds.push_back(clientId);
+			}
+		}
+		stats.assign(clientIds.size(), {});
+		for (size_t index = 0; index < clientIds.size(); ++index) {
+			if (!m_Server->SessionStats(clientIds[index], stats[index])) clientIds[index] = 0;
+		}
+
+		sample total;
+		total.TimeUs = nowUs - m_StartUs;
+		uint32_t counted = 0;
+		uint32_t clocks = 0;
+		std::scoped_lock lock(m_Lock);
+		for (size_t index = 0; index < clientIds.size(); ++index) {
+			const auto found = clientIds[index] != 0 ? m_Peers.find(clientIds[index]) : m_Peers.end();
+			if (found == m_Peers.end()) continue;
+			peer& entry = found->second;
+			sample value;
+			value.TimeUs = total.TimeUs;
+			entry.Sampler.Take(value, stats[index].Link, stats[index].RttUs, nowUs);
+			entry.History.Push(value);
+			entry.Info.Last = value;
+
+			++counted;
+			total.RttMs += value.RttMs;
+			total.LossPercent += value.LossPercent;
+			if (value.HasClock) {
+				++clocks;
+				total.OutboundDelayMs += value.OutboundDelayMs;
+				total.InboundDelayMs += value.InboundDelayMs;
+			}
+			total.SendRate += value.SendRate;
+			total.ReceiveRate += value.ReceiveRate;
+			total.TargetRate += value.TargetRate;
+			total.AckedRate += value.AckedRate;
+			total.ResendRate += value.ResendRate;
+			total.QueuedBytes += value.QueuedBytes;
+			total.MessagesSentRate += value.MessagesSentRate;
+			total.MessagesReceivedRate += value.MessagesReceivedRate;
+		}
+		if (counted != 0) {
+			total.RttMs /= static_cast<float>(counted);
+			total.LossPercent /= static_cast<float>(counted);
+		}
+		if (clocks != 0) {
+			total.HasClock = true;
+			total.OutboundDelayMs /= static_cast<float>(clocks);
+			total.InboundDelayMs /= static_cast<float>(clocks);
+		}
+		m_Total.Push(total);
+	}
+}
+
+} // namespace app

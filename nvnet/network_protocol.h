@@ -15,12 +15,14 @@
 // Channels (frame Type):
 //   AUTH     handshake, first data byte is an auth_type:
 //              client HELLO (padded to MaxDatagramSize)
-//                -> server CHALLENGE(cookie, the server's X25519 key for the period, its signature by the server identity)
+//                -> server CHALLENGE(cookie, the server's X25519 key for the period, its signature by the server identity,
+//                   the identity's public key)
 //              client AUTH(cookie, its own X25519 key, credentials encrypted with the shared key)
 //                -> server PENDING while the application decides, then ACCEPT(ClientId, Signature) or REJECT(reason)
 //            The server keeps no state before a valid cookie comes back, so spoofed HELLOs cost it nothing, and the
 //            padded HELLO is larger than the CHALLENGE, so the server cannot be used to amplify traffic. A client that
-//            knows the server's identity key checks the signature, so no one can pose as the server.
+//            knows the server's identity key checks the signature, so no one can pose as the server; one that does not
+//            yet may take the key the CHALLENGE gives, and pin it from then on (trust on first use).
 //   CONTROL  session upkeep, first data byte is a control_type: HEARTBEAT, DISCONNECT, PROBE, PROBE_ACK, ...
 //   AUDIO, VIDEO, RAW  unreliable: a message missing a fragment is dropped.
 //   COMMAND  reliable and ordered: over UDP, resent until acknowledged by Ack/AckBits, which every packet carries; over
@@ -50,7 +52,7 @@ static_assert(std::endian::native == std::endian::little, "The wire format is li
 
 // The bytes 'N' 'V' at the start of every datagram.
 inline constexpr uint16_t ProtocolMagic = 'N' | ('V' << 8);
-inline constexpr uint8_t ProtocolVersion = 3;
+inline constexpr uint8_t ProtocolVersion = 4;
 
 // Small enough to cross any IPv4 or IPv6 path without IP fragmentation (IPv6 guarantees 1280 bytes, minus headers).
 inline constexpr uint32_t MaxDatagramSize = 1200;
@@ -240,6 +242,8 @@ struct challenge_payload {
 	// The server's X25519 key for the period of CookieTime, and its signature by the server identity (see PeriodKeyMessage).
 	uint8_t ServerKey[PublicKeySize] = {};
 	uint8_t ServerKeySignature[KeySignatureSize] = {};
+	// The public key of the server identity, which made the signature.
+	uint8_t ServerIdentity[PublicKeySize] = {};
 };
 
 // Padded to a full datagram: never smaller than the CHALLENGE answer, and it checks the path carries MaxDatagramSize.
@@ -310,7 +314,7 @@ struct feedback_payload {
 static_assert(FrameHeaderSize + sizeof(hello_payload) == MaxPayloadSize);
 static_assert(sizeof(hello_payload) >= sizeof(challenge_payload), "HELLO must not be smaller than its answer");
 static_assert(sizeof(heartbeat_payload) == 17 && sizeof(accept_payload) == 17);
-static_assert(sizeof(challenge_payload) == 117 && sizeof(auth_payload) == 57);
+static_assert(sizeof(challenge_payload) == 149 && sizeof(auth_payload) == 57);
 
 // Largest credentials an AUTH carries.
 inline constexpr uint32_t MaxCredentialsSize = MaxPayloadSize - FrameHeaderSize - sizeof(auth_payload) - PacketTagSize;

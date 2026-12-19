@@ -1,0 +1,106 @@
+#pragma once
+
+// The application's server: accepts clients (with a password when one is set), echoes what they send, stamping the
+// traffic generator's messages, and samples every session.
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app_stats.h"
+#include "network_server.h"
+
+namespace app {
+
+inline constexpr uint16_t DefaultPort = 19030;
+// Samples kept per client: a minute. The server's totals keep HistorySamples.
+inline constexpr uint32_t PeerHistorySamples = 600;
+
+struct host_config {
+	// "0.0.0.0" for every IPv4 address, "::" for IPv6 and IPv4.
+	std::string BindHost = "0.0.0.0";
+	// 0 lets the system choose.
+	uint16_t Port = DefaultPort;
+	bool IsUdp = true;
+	bool IsTcp = true;
+	// Empty: anyone may join.
+	std::string Password;
+	uint32_t Workers = 2;
+	uint32_t MaxClients = 256;
+};
+
+struct peer_info {
+	uint32_t ClientId = 0;
+	std::string Name;
+	net::endpoint Address;
+	net::transport_type Transport = net::transport_type::UDP;
+	uint64_t ConnectedUs = 0;
+	sample Last;
+};
+
+// Client name and password, as the joiner sends them and the host reads them.
+std::string MakeCredentials(const std::string& name, const std::string& password);
+
+class host final : public net::server_handler {
+public:
+	explicit host(event_log& log) : m_Log(log) {}
+	~host();
+
+	host(const host&) = delete;
+	host& operator=(const host&) = delete;
+
+	// The identity is copied. False with error when the address does not resolve or a socket cannot open.
+	bool Start(const host_config& config, const net::crypto::identity_key& identity, std::string& error);
+	// Tells the clients the server stops.
+	void Stop();
+	bool IsRunning() const noexcept { return m_Server != nullptr; }
+
+	net::endpoint UdpAddress() const noexcept;
+	net::endpoint TcpAddress() const noexcept;
+	net::crypto::public_key IdentityKey() const noexcept;
+	net::server_stats Stats() const noexcept;
+
+	// The clients connected, with their last sample.
+	void Peers(std::vector<peer_info>& output) const;
+	bool PeerHistory(uint32_t clientId, std::vector<sample>& output) const;
+	// The sums over the clients: rates add up, delays are averaged.
+	void TotalHistory(std::vector<sample>& output) const;
+	bool Kick(uint32_t clientId);
+
+private:
+	struct peer {
+		peer_info Info;
+		bool IsConnected = false;
+		link_sampler Sampler;
+		history History{ PeerHistorySamples };
+	};
+
+	void OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth_request& request) override;
+	void OnConnected(net::server& owner, uint32_t clientId) override;
+	void OnMessage(net::server& owner, uint32_t clientId, net::message& received) override;
+	void OnDisconnected(net::server& owner, uint32_t clientId, net::close_reason reason) override;
+
+	void RunSampler();
+
+	event_log& m_Log;
+	host_config m_Config;
+	std::unique_ptr<net::server> m_Server;
+
+	mutable std::mutex m_Lock;
+	std::map<uint32_t, peer> m_Peers;
+	history m_Total;
+
+	std::thread m_Sampler;
+	std::mutex m_StopLock;
+	std::condition_variable m_StopSignal;
+	bool m_IsStopping = false;
+	uint64_t m_StartUs = 0;
+};
+
+} // namespace app

@@ -1,0 +1,131 @@
+#pragma once
+
+// The traffic generator's messages: a traffic_header, then filler up to the size chosen. The server stamps EchoArrivalUs
+// with its own clock and sends the message back as it came; the client then knows the round trip, and with the peer
+// clock's offset, each way's delay.
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "app_stats.h"
+#include "network_protocol.h"
+
+namespace app {
+
+struct traffic_header {
+	static constexpr uint32_t MagicValue = 0x6774766E;  // "nvtg"
+
+	uint32_t Magic = MagicValue;
+	uint32_t Reserved = 0;
+	// Counted from 0 per generator start.
+	uint64_t Number = 0;
+	// The client's NowUs when sent.
+	uint64_t SentUs = 0;
+	// The server's NowUs when it arrived there; 0 until then.
+	uint64_t EchoArrivalUs = 0;
+};
+static_assert(sizeof(traffic_header) == 32);
+
+inline constexpr uint32_t MinTrafficSize = sizeof(traffic_header);
+inline constexpr uint32_t MaxTrafficSize = 64 << 10;
+inline constexpr uint32_t MaxTrafficRate = 20'000;
+// A message not echoed within this time is counted lost; arriving later, it is counted late.
+inline constexpr uint64_t EchoTimeoutUs = 2'000'000;
+
+struct traffic_config {
+	bool IsEnabled = false;
+	// AUDIO, VIDEO, RAW (unreliable) or COMMAND (reliable).
+	net::data_type Type = net::data_type::RAW;
+	// Bytes per message, MinTrafficSize to MaxTrafficSize.
+	uint32_t Size = 200;
+	// Messages per second, 1 to MaxTrafficRate.
+	uint32_t Rate = 100;
+
+	bool IsValid() const noexcept {
+		const bool isTypeValid = Type == net::data_type::AUDIO || Type == net::data_type::VIDEO || Type == net::data_type::RAW
+			|| Type == net::data_type::COMMAND;
+		return isTypeValid && Size >= MinTrafficSize && Size <= MaxTrafficSize && Rate >= 1 && Rate <= MaxTrafficRate;
+	}
+};
+
+// "AUDIO", "VIDEO", "RAW", "COMMAND"; false for another name.
+bool ParseTrafficType(std::string_view name, net::data_type& type);
+const char* TrafficTypeName(net::data_type type);
+
+// The server side: stamps a traffic message in place. False when it is not one.
+bool StampEcho(std::span<uint8_t> data, uint64_t nowUs) noexcept;
+
+struct traffic_totals {
+	uint64_t Sent = 0;
+	// Send refused: the queue or the COMMAND window is full.
+	uint64_t Refused = 0;
+	uint64_t Echoed = 0;
+	uint64_t Lost = 0;
+	// Echoed after being counted lost.
+	uint64_t Late = 0;
+	// Echoed before one sent earlier.
+	uint64_t Reordered = 0;
+	uint64_t Duplicates = 0;
+};
+
+// The client side: what was sent, matched with the echoes. Not thread-safe.
+class echo_tracker {
+public:
+	echo_tracker();
+
+	// Starts over: numbers from 0, nothing pending.
+	void Reset() noexcept;
+	// Fills the header of a message to send now; Sent or Refused says what became of it.
+	void Prepare(std::span<uint8_t> data, uint64_t nowUs) noexcept;
+	void Sent() noexcept;
+	void Refused() noexcept;
+	// An echo arrived. offsetUs: the server's clock minus ours, when known.
+	void Echo(std::span<const uint8_t> data, uint64_t nowUs, bool hasOffset, int64_t offsetUs) noexcept;
+	// Counts as lost what waited past EchoTimeoutUs.
+	void Sweep(uint64_t nowUs) noexcept;
+	// The generator's part of a sample, from what happened since the last call.
+	void Take(sample& output, double seconds);
+
+	const traffic_totals& Totals() const noexcept { return m_Totals; }
+	// Since Reset or ClearHistograms.
+	const delay_histogram& RoundTrips() const noexcept { return m_RoundTrips; }
+	const delay_histogram& UpDelays() const noexcept { return m_UpDelays; }
+	const delay_histogram& DownDelays() const noexcept { return m_DownDelays; }
+	void ClearHistograms() noexcept;
+
+private:
+	// Messages pending at once: MaxTrafficRate for EchoTimeoutUs fits.
+	static constexpr uint32_t RingSize = 1u << 16;
+
+	struct slot {
+		uint64_t Number = UINT64_MAX;
+		uint64_t SentUs = 0;
+		bool IsEchoed = false;
+	};
+
+	void Expire(slot& entry) noexcept;
+
+	std::vector<slot> m_Ring;
+	// Numbers [m_Oldest, m_Next) are in the ring, those before m_Oldest resolved.
+	uint64_t m_Oldest = 0;
+	uint64_t m_Next = 0;
+	uint64_t m_HighestEchoed = 0;
+	uint64_t m_PreparedUs = 0;
+	bool m_HasEchoed = false;
+	traffic_totals m_Totals;
+
+	// Of the current interval.
+	std::vector<uint64_t> m_IntervalRoundTrips;
+	std::vector<uint64_t> m_IntervalUp;
+	std::vector<uint64_t> m_IntervalDown;
+	uint64_t m_IntervalEchoed = 0;
+	uint64_t m_IntervalLost = 0;
+
+	delay_histogram m_RoundTrips;
+	delay_histogram m_UpDelays;
+	delay_histogram m_DownDelays;
+};
+
+} // namespace app
