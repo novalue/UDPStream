@@ -1,23 +1,22 @@
 #include "gui_app.h"
 
 #include <algorithm>
-#include <cstdio>
+#include <cmath>
 #include <ctime>
 
 namespace gui {
 
-static std::string Printf(const char* format, double value) {
-	char text[64];
-	std::snprintf(text, sizeof(text), format, value);
-	return text;
+// What printf's '+' flag adds: -0 keeps its own sign.
+static const char* PlusSign(double value) {
+	return std::signbit(value) ? "" : "+";
 }
 
-static std::string Milliseconds(double value) {
+static nv::string Milliseconds(double value) {
 	return FormatDelay(value * 1000);
 }
 
 // Cells side by side, as wide as their weights: the first aligned left, the others right.
-static void Cells(ui& context, const rect& row, std::span<const std::string> cells, std::span<const float> weights, color value, font& face) {
+static void Cells(ui& context, const rect& row, std::span<const nv::string> cells, std::span<const float> weights, color value, font& face) {
 	float total = 0;
 	for (float weight : weights) total += weight;
 	float at = 0;
@@ -33,16 +32,16 @@ static void Cells(ui& context, const rect& row, std::span<const std::string> cel
 int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
 	struct tile {
-		std::string Label;
-		std::string Value;
-		std::string Detail;
+		nv::string Label;
+		nv::string Value;
+		nv::string Detail;
 		color Color = 0;
 	};
 	std::vector<tile> tiles;
-	const std::string none = "\xE2\x80\x94";
+	const nv::string none = "\xE2\x80\x94";
 	const bool hasSamples = !m_Samples.empty();
 	const app::sample last = hasSamples ? app::Average(m_Samples, 10) : app::sample{};
-	auto value = [&](bool isKnown, std::string text) { return isKnown ? std::move(text) : none; };
+	auto value = [&](bool isKnown, nv::string text) { return isKnown ? std::move(text) : none; };
 
 	if (m_Mode == app_mode::LOCAL || m_Mode == app_mode::CLIENT) {
 		const bool hasEcho = last.Echoes != 0;
@@ -53,19 +52,19 @@ int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 		tiles.push_back({ "Sending", value(hasSamples, FormatRate(last.SendRate)), last.TargetRate > 0 ? "allowed " + FormatRate(last.TargetRate) : "",
 			colors.Series[1] });
 		tiles.push_back({ "Receiving", value(hasSamples, FormatRate(last.ReceiveRate)), "", colors.Series[4] });
-		tiles.push_back({ "Loss", value(hasSamples, Printf("%.1f %%", last.LossPercent)),
-			m_Status.Traffic.IsEnabled ? Printf("messages %.1f %%", last.MessageLossPercent) : "", colors.Series[6] });
-		tiles.push_back({ "Clock offset", value(last.HasClock, Printf("%+.2f ms", last.OffsetMs)),
-			last.HasDrift ? Printf("drift %+.1f ppm", last.DriftPpm) : "", colors.Series[7] });
+		tiles.push_back({ "Loss", value(hasSamples, nv::string::Format<"%.1^ \\%">(last.LossPercent)),
+			m_Status.Traffic.IsEnabled ? nv::string::Format<"messages %.1^ \\%">(last.MessageLossPercent) : "", colors.Series[6] });
+		tiles.push_back({ "Clock offset", value(last.HasClock, nv::string::Format<"%^%.2^ ms">(PlusSign(last.OffsetMs), last.OffsetMs)),
+			last.HasDrift ? nv::string::Format<"drift %^%.1^ ppm">(PlusSign(last.DriftPpm), last.DriftPpm) : "", colors.Series[7] });
 	}
 	else if (m_Mode == app_mode::SERVER) {
-		tiles.push_back({ "Clients", std::to_string(m_Peers.size()), m_SelectedPeer != 0 ? "one selected" : "all shown", colors.Series[0] });
+		tiles.push_back({ "Clients", nv::string::From(m_Peers.size()), m_SelectedPeer != 0 ? "one selected" : "all shown", colors.Series[0] });
 		tiles.push_back({ "Receiving", value(hasSamples, FormatRate(last.ReceiveRate)), "", colors.Series[4] });
 		tiles.push_back({ "Sending", value(hasSamples, FormatRate(last.SendRate)), "", colors.Series[1] });
 		tiles.push_back({ "Messages in", value(hasSamples, FormatNumber(last.MessagesReceivedRate, 0) + " /s"), "", colors.Series[2] });
 		tiles.push_back({ "Messages out", value(hasSamples, FormatNumber(last.MessagesSentRate, 0) + " /s"), "", colors.Series[5] });
 		tiles.push_back({ "Round trip", value(hasSamples && !m_Peers.empty(), Milliseconds(last.RttMs)), "", colors.Series[3] });
-		tiles.push_back({ "Loss", value(hasSamples, Printf("%.1f %%", last.LossPercent)), "", colors.Series[6] });
+		tiles.push_back({ "Loss", value(hasSamples, nv::string::Format<"%.1^ \\%">(last.LossPercent)), "", colors.Series[6] });
 	}
 	else if (m_Mode == app_mode::PROXY) {
 		const bool hasPoints = !m_ProxyPoints.empty();
@@ -78,12 +77,12 @@ int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 				point.Overflowed[direction] += m_ProxyPoints[index].Overflowed[direction] / static_cast<float>(count);
 			}
 		}
-		tiles.push_back({ "Clients", std::to_string(m_ProxyClients), "", colors.Series[0] });
+		tiles.push_back({ "Clients", nv::string::From(m_ProxyClients), "", colors.Series[0] });
 		tiles.push_back({ "To the server", value(hasPoints, FormatRate(point.Rate[0])), "", colors.Series[1] });
 		tiles.push_back({ "To the client", value(hasPoints, FormatRate(point.Rate[1])), "", colors.Series[2] });
 		tiles.push_back({ "Lost", value(hasPoints, FormatNumber(point.Lost[0] + point.Lost[1], 1) + " /s"), "", colors.Series[6] });
 		tiles.push_back({ "Overflowed", value(hasPoints, FormatNumber(point.Overflowed[0] + point.Overflowed[1], 1) + " /s"), "", colors.Series[4] });
-		tiles.push_back({ "In flight", std::to_string(m_ProxyCounters[0].InFlight + m_ProxyCounters[1].InFlight), "datagrams", colors.Series[5] });
+		tiles.push_back({ "In flight", nv::string::From(m_ProxyCounters[0].InFlight + m_ProxyCounters[1].InFlight), "datagrams", colors.Series[5] });
 	}
 	if (tiles.empty()) return y;
 
@@ -104,7 +103,7 @@ int32_t application::Tiles(int32_t x, int32_t y, int32_t w) {
 		const rect inner = box.Shrink(m_Ui.Px(14), m_Ui.Px(9));
 		m_Canvas.Text(m_Fonts.Small, { inner.X, inner.Y, inner.W, m_Ui.Px(16) }, each.Label, colors.TextDim);
 		m_Canvas.Text(m_Fonts.Title, { inner.X, inner.Y + m_Ui.Px(17), inner.W, m_Ui.Px(28) }, each.Value, colors.Text);
-		if (!each.Detail.empty()) m_Canvas.Text(m_Fonts.Small, { inner.X, inner.Bottom() - m_Ui.Px(15), inner.W, m_Ui.Px(15) }, each.Detail, colors.TextDim);
+		if (!each.Detail.IsEmpty()) m_Canvas.Text(m_Fonts.Small, { inner.X, inner.Bottom() - m_Ui.Px(15), inner.W, m_Ui.Px(15) }, each.Detail, colors.TextDim);
 	}
 	return y + rows * (height + gap) - gap;
 }
@@ -233,10 +232,10 @@ int32_t application::TrafficTable(int32_t x, int32_t y, int32_t w) {
 	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + 2 * rowHeight };
 	rect content = m_Ui.Panel(area, "Test traffic totals");
 	const app::traffic_totals& totals = m_Status.Totals;
-	const std::string header[] = { "Sent", "Echoed", "Lost", "Late", "Reordered", "Duplicates", "Refused", "Dropped", "Reconnects" };
-	const std::string values[] = { std::to_string(totals.Sent), std::to_string(totals.Echoed), std::to_string(totals.Lost),
-		std::to_string(totals.Late), std::to_string(totals.Reordered), std::to_string(totals.Duplicates), std::to_string(totals.Refused),
-		std::to_string(m_Status.MessagesDropped), std::to_string(m_Status.Reconnects) };
+	const nv::string header[] = { "Sent", "Echoed", "Lost", "Late", "Reordered", "Duplicates", "Refused", "Dropped", "Reconnects" };
+	const nv::string values[] = { nv::string::From(totals.Sent), nv::string::From(totals.Echoed), nv::string::From(totals.Lost),
+		nv::string::From(totals.Late), nv::string::From(totals.Reordered), nv::string::From(totals.Duplicates), nv::string::From(totals.Refused),
+		nv::string::From(m_Status.MessagesDropped), nv::string::From(m_Status.Reconnects) };
 	const int32_t count = static_cast<int32_t>(std::size(header));
 	const rect headerRow = content.TakeTop(rowHeight);
 	const rect valueRow = content.TakeTop(rowHeight);
@@ -254,16 +253,16 @@ int32_t application::ProxyTable(int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
 	const int32_t rowHeight = m_Ui.Px(26);
 	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + 3 * rowHeight };
-	rect content = m_Ui.Panel(area, "Proxy, " + std::to_string(m_ProxyClients) + (m_ProxyClients == 1 ? " client" : " clients"));
+	rect content = m_Ui.Panel(area, nv::string::Format<"Proxy, %^ %^">(m_ProxyClients, m_ProxyClients == 1 ? "client" : "clients"));
 	static constexpr float Weights[] = { 1.4f, 1, 1, 1.2f, 1, 1, 1, 1 };
-	const std::string header[] = { "", "Received", "Forwarded", "Data", "Lost", "Overflowed", "Duplicated", "In flight" };
+	const nv::string header[] = { "", "Received", "Forwarded", "Data", "Lost", "Overflowed", "Duplicated", "In flight" };
 	Cells(m_Ui, content.TakeTop(rowHeight), header, Weights, colors.TextDim, m_Fonts.Small);
 	const char* const names[] = { "To the server", "To the client" };
 	for (size_t direction = 0; direction < 2; ++direction) {
 		const app::path_counters& counters = m_ProxyCounters[direction];
-		const std::string row[] = { names[direction], std::to_string(counters.Received), std::to_string(counters.Forwarded),
-			FormatBytes(static_cast<double>(counters.BytesForwarded)), std::to_string(counters.Lost), std::to_string(counters.Overflowed),
-			std::to_string(counters.Duplicated), std::to_string(counters.InFlight) };
+		const nv::string row[] = { names[direction], nv::string::From(counters.Received), nv::string::From(counters.Forwarded),
+			FormatBytes(static_cast<double>(counters.BytesForwarded)), nv::string::From(counters.Lost), nv::string::From(counters.Overflowed),
+			nv::string::From(counters.Duplicated), nv::string::From(counters.InFlight) };
 		Cells(m_Ui, content.TakeTop(rowHeight), row, Weights, colors.Text, m_Fonts.Text);
 	}
 	return area.Bottom();
@@ -276,9 +275,9 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 	const int32_t rows = static_cast<int32_t>(m_Peers.size()) + (isSelectable ? 1 : 0) + (m_Peers.empty() ? 1 : 0);
 	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + (rows + 1) * rowHeight };
 	const size_t count = m_Peers.size();
-	rect content = m_Ui.Panel(area, "Clients, " + std::to_string(count) + " connected");
+	rect content = m_Ui.Panel(area, nv::string::Format<"Clients, %^ connected">(count));
 	static constexpr float Weights[] = { 1.6f, 2.2f, 0.7f, 1.1f, 1.1f, 1.4f, 1.4f, 0.9f, 0.9f };
-	const std::string header[] = { "Name", "Address", "Via", "Connected", "Round trip", "Receiving", "Sending", "Loss", "" };
+	const nv::string header[] = { "Name", "Address", "Via", "Connected", "Round trip", "Receiving", "Sending", "Loss", "" };
 	Cells(m_Ui, content.TakeTop(rowHeight), header, Weights, colors.TextDim, m_Fonts.Small);
 	const float radius = static_cast<float>(m_Ui.Px(5));
 	float weightSum = 0;
@@ -294,7 +293,7 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 			m_SelectedPeer = 0;
 			m_LastFetchUs = 0;
 		}
-		const std::string cells[] = { "All clients: their sums" };
+		const nv::string cells[] = { "All clients: their sums" };
 		static constexpr float Whole[] = { 1 };
 		Cells(m_Ui, row, cells, Whole, colors.Text, m_Fonts.Text);
 	}
@@ -314,10 +313,10 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 			m_SelectedPeer = peer.ClientId;
 			m_LastFetchUs = 0;
 		}
-		const std::string cells[] = { peer.Name.empty() ? "#" + std::to_string(peer.ClientId) : peer.Name, peer.Address.ToString(),
+		const nv::string cells[] = { peer.Name.empty() ? nv::string::Format<"#%^">(peer.ClientId) : nv::string(peer.Name), nv::string(peer.Address.ToString()),
 			peer.Transport == net::transport_type::UDP ? "UDP" : "TCP",
 			FormatDuration(nowUs > peer.ConnectedUs ? static_cast<double>(nowUs - peer.ConnectedUs) / 1e6 : 0.0), Milliseconds(peer.Last.RttMs),
-			FormatRate(peer.Last.ReceiveRate), FormatRate(peer.Last.SendRate), Printf("%.1f %%", peer.Last.LossPercent) };
+			FormatRate(peer.Last.ReceiveRate), FormatRate(peer.Last.SendRate), nv::string::Format<"%.1^ \\%">(peer.Last.LossPercent) };
 		Cells(m_Ui, row, cells, Weights, colors.Text, m_Fonts.Text);
 		if (m_Ui.Button(kick, "Kick", button_style::FLAT)) Host()->Kick(peer.ClientId);
 		m_Ui.PopId();
@@ -325,7 +324,7 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 	return area.Bottom();
 }
 
-static std::string FormatClock(int64_t wallUs) {
+static nv::string FormatClock(int64_t wallUs) {
 	const std::time_t seconds = static_cast<std::time_t>(wallUs / 1'000'000);
 	std::tm local{};
 #ifdef _WIN32
@@ -333,9 +332,7 @@ static std::string FormatClock(int64_t wallUs) {
 #else
 	localtime_r(&seconds, &local);
 #endif
-	char text[32];
-	std::snprintf(text, sizeof(text), "%02d:%02d:%02d.%03d", local.tm_hour, local.tm_min, local.tm_sec, static_cast<int>(wallUs / 1000 % 1000));
-	return text;
+	return nv::string::Format<"%>_02^:%>_02^:%>_02^.%>_03^">(local.tm_hour, local.tm_min, local.tm_sec, wallUs / 1000 % 1000);
 }
 
 void application::LogView(const rect& area) {
@@ -344,7 +341,12 @@ void application::LogView(const rect& area) {
 	const auto wallOf = [&](uint64_t timeUs) { return m_WallBaseUs + (static_cast<int64_t>(timeUs) - static_cast<int64_t>(m_SteadyBaseUs)); };
 	if (m_Ui.Button({ area.Right() - m_Ui.Px(12) - m_Ui.Px(70), area.Y + m_Ui.Px(9), m_Ui.Px(70), m_Ui.Px(24) }, "Copy", button_style::FLAT)) {
 		std::string text;
-		for (const log_line& line : m_Lines) text += FormatClock(wallOf(line.TimeUs)) + "  " + line.Text + "\n";
+		for (const log_line& line : m_Lines) {
+			text += FormatClock(wallOf(line.TimeUs));
+			text += "  ";
+			text += line.Text;
+			text += '\n';
+		}
 		m_Ui.Host().SetClipboard(text);
 	}
 	if (content.IsEmpty()) return;

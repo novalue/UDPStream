@@ -1,13 +1,25 @@
 #include "app_proxy.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <map>
 #include <random>
+#include <string_view>
 #include <vector>
 
 #include "app_timer.h"
 #include "network_session.h"
+#include "Tools/type_map.h"
+#include "Tools/type_string.h"
+
+using packed_endpoint = std::array<uint8_t, net::endpoint::PackedSize>;
+
+template <>
+struct nv::Hash<packed_endpoint> {
+	uint64_t operator()(const packed_endpoint& key) const {
+		return nv::Hash<std::string_view>{}(std::string_view(reinterpret_cast<const char*>(key.data()), key.size()));
+	}
+};
 
 namespace app {
 
@@ -35,8 +47,8 @@ struct proxy::state {
 	net::message_pool Pool{ size_t(64) << 20, net::MaxDatagramSize };
 	net::io_loop Loop;
 	net::udp_socket* Front = nullptr;
-	std::map<std::array<uint8_t, net::endpoint::PackedSize>, binding> Bindings;
-	std::map<net::udp_socket*, net::endpoint> ClientOf;
+	nv::map<packed_endpoint, binding, nv::MapKind::Unordered> Bindings;
+	nv::map<net::udp_socket*, net::endpoint, nv::MapKind::Unordered> ClientOf;
 	// A heap on DueUs, then Order: equal times leave in arrival order.
 	std::vector<delayed> Queue;
 	std::mt19937_64 Random{ std::random_device{}() };
@@ -94,13 +106,13 @@ bool proxy::Start(const proxy_config& config, std::string& error) {
 
 	m_State = std::make_unique<state>(*this);
 	if (!m_State->Loop.IsValid()) {
-		error = "the system refused the proxy's event loop (error " + std::to_string(m_State->Loop.LastError()) + ")";
+		error = nv::string::Format<"the system refused the proxy's event loop (error %^)">(m_State->Loop.LastError());
 		m_State.reset();
 		return false;
 	}
 	m_State->Front = m_State->Loop.OpenUdp(config.Listen);
 	if (m_State->Front == nullptr) {
-		error = "cannot open the proxy's socket on " + config.Listen.ToString() + " (error " + std::to_string(m_State->Loop.LastError()) + ")";
+		error = nv::string::Format<"cannot open the proxy's socket on %^ (error %^)">(config.Listen.ToString(), m_State->Loop.LastError());
 		m_State.reset();
 		return false;
 	}
@@ -171,11 +183,13 @@ void proxy::Run() {
 
 		while (current.Rebinds != m_RebindsRequested.load()) {
 			++current.Rebinds;
-			for (auto& [key, entry] : current.Bindings) {
+			for (auto [key, entry] : current.Bindings) {
 				net::udp_socket* outer = current.Loop.OpenUdp(AnyAddress(m_Config.Server.Family));
 				if (outer == nullptr) continue;
-				current.ClientOf[outer] = current.ClientOf[entry.Outer];
-				current.ClientOf.erase(entry.Outer);
+				const net::endpoint* client = current.ClientOf.Find(entry.Outer);
+				const net::endpoint address = client != nullptr ? *client : net::endpoint{};
+				current.ClientOf.Remove(entry.Outer);
+				current.ClientOf.AddOrReplace(outer, address);
 				entry.Outer = outer;
 			}
 		}
@@ -203,25 +217,26 @@ void proxy::OnDatagram(net::udp_socket& socket, const net::endpoint& from, net::
 	proxy_direction direction;
 	if (&socket == current.Front) {
 		direction = proxy_direction::TO_SERVER;
-		auto found = current.Bindings.find(from.Pack());
-		if (found == current.Bindings.end()) {
-			if (current.Bindings.size() >= m_Config.MaxClients) return;
+		const packed_endpoint key = from.Pack();
+		state::binding* found = current.Bindings.Find(key);
+		if (found == nullptr) {
+			if (current.Bindings.Size() >= m_Config.MaxClients) return;
 			net::udp_socket* outer = current.Loop.OpenUdp(AnyAddress(m_Config.Server.Family));
 			if (outer == nullptr) return;
-			found = current.Bindings.emplace(from.Pack(), state::binding{ outer }).first;
-			current.ClientOf[outer] = from;
-			m_ClientCount.store(static_cast<uint32_t>(current.Bindings.size()), std::memory_order_relaxed);
+			found = current.Bindings.Add(key, state::binding{ outer });
+			current.ClientOf.AddOrReplace(outer, from);
+			m_ClientCount.store(static_cast<uint32_t>(current.Bindings.Size()), std::memory_order_relaxed);
 		}
-		via = found->second.Outer;
+		via = found->Outer;
 		to = m_Config.Server;
 	}
 	else {
 		direction = proxy_direction::TO_CLIENT;
-		const auto client = current.ClientOf.find(&socket);
+		const net::endpoint* client = current.ClientOf.Find(&socket);
 		// Sent to an outer address given up by Rebind.
-		if (client == current.ClientOf.end()) return;
+		if (client == nullptr) return;
 		via = current.Front;
-		to = client->second;
+		to = *client;
 	}
 
 	state::path& path = current.Paths[static_cast<size_t>(direction)];

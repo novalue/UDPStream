@@ -29,9 +29,9 @@ struct graph_options {
 	int32_t Decimals = 1;
 };
 
-std::string FormatValue(double value, const graph_options& options);
+nv::string FormatValue(double value, const graph_options& options);
 // "850 µs", "12.3 ms", "1.20 s"
-std::string FormatDelay(double microseconds);
+nv::string FormatDelay(double microseconds);
 
 // Times in seconds, ascending, the newest 0 and the older negative. A legend entry clicked hides its line.
 void LineGraph(ui& context, const rect& area, std::string_view name, std::string_view title, const std::vector<float>& times,

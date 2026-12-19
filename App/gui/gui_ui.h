@@ -8,8 +8,9 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
+#include "Tools/type_map.h"
+#include "Tools/type_string.h"
 #include "gui_canvas.h"
 #include "gui_window.h"
 
@@ -95,6 +96,7 @@ public:
 	bool HasKeyboard() const noexcept { return m_Focus != 0; }
 	// Taken once by the first scroll area under the pointer.
 	float TakeWheel(const rect& area) noexcept;
+	// Valid until the next State: adding a state may move the others.
 	float& State(widget_id id, float initial = 0);
 
 	void Label(const rect& area, std::string_view text, color value, align alignment = align::LEFT, font* face = nullptr);
@@ -123,7 +125,7 @@ public:
 	rect Panel(const rect& area, std::string_view title);
 
 	// Shown by the pointer over everything else, at EndFrame.
-	void Tooltip(std::string text) { m_Tooltip = std::move(text); }
+	void Tooltip(std::string_view text) { m_Tooltip = text; }
 	void SetCursor(cursor_shape shape) noexcept { m_Cursor = shape; }
 	// What was drawn depends on what is learned only by drawing it (a panel's height, a scroll): draw again at once.
 	bool NeedsRedraw() const noexcept { return m_NeedsRedraw; }
@@ -151,7 +153,7 @@ private:
 	input m_Input;
 	float m_Scale = 1;
 	std::vector<widget_id> m_IdStack;
-	std::unordered_map<widget_id, float> m_States;
+	nv::map<widget_id, float, nv::MapKind::Unordered> m_States;
 	widget_id m_Active = 0;
 	widget_id m_Focus = 0;
 	widget_id m_FocusNext = 0;
@@ -169,11 +171,11 @@ private:
 };
 
 // "1.5", "12", "1.2k": a number in little room.
-std::string FormatNumber(double value, int32_t decimals);
+nv::string FormatNumber(double value, int32_t decimals);
 // "512 B/s", "1.2 MB/s"
-std::string FormatRate(double bytesPerSecond);
-std::string FormatBytes(double bytes);
+nv::string FormatRate(double bytesPerSecond);
+nv::string FormatBytes(double bytes);
 // "1:02:03", "2:03", "3 s"
-std::string FormatDuration(double seconds);
+nv::string FormatDuration(double seconds);
 
 } // namespace gui

@@ -2,15 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 
 namespace gui {
-
-static std::string Printf(const char* format, double value) {
-	char text[64];
-	std::snprintf(text, sizeof(text), format, value);
-	return text;
-}
 
 rect application::FieldRow(column& content, std::string_view label) {
 	rect row = content.Row(m_Ui.ControlHeight());
@@ -144,7 +137,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 	}
 	if (!m_Error.empty()) content.Y = Paragraph(content.X, content.Y, content.W, m_Error, colors.Bad, m_Fonts.Small) + content.Gap;
 
-	const std::string uptime = FormatDuration(static_cast<double>(net::NowUs() - m_SessionStartUs) / 1e6);
+	const nv::string uptime = FormatDuration(static_cast<double>(net::NowUs() - m_SessionStartUs) / 1e6);
 	app::host* server = Host();
 	app::proxy* relay = Proxy();
 	if (isRunning && server != nullptr) {
@@ -156,7 +149,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 	if (isRunning && relay != nullptr) InfoRow(content, "Proxy", relay->Address().ToString(), colors.Text);
 	if (isRunning && m_Mode == app_mode::PROXY && relay != nullptr) InfoRow(content, "Server", relay->Server().ToString(), colors.Text);
 	if (isRunning) InfoRow(content, "Uptime", uptime, colors.Text);
-	if (isRunning && m_Mode == app_mode::SERVER) InfoRow(content, "Clients", std::to_string(m_Peers.size()), colors.Text);
+	if (isRunning && m_Mode == app_mode::SERVER) InfoRow(content, "Clients", nv::string::From(m_Peers.size()), colors.Text);
 
 	if (m_Mode == app_mode::CLIENT) {
 		std::string host;
@@ -172,7 +165,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 					app::Fingerprint(m_Status.Identity) + (m_Status.IsFirstContact ? "  (new, remembered)" : "  (known)"),
 					m_Status.IsFirstContact ? colors.Warning : colors.Good);
 			}
-			if (m_Status.Reconnects != 0) InfoRow(content, "Reconnects", std::to_string(m_Status.Reconnects), colors.Text);
+			if (m_Status.Reconnects != 0) InfoRow(content, "Reconnects", nv::string::From(m_Status.Reconnects), colors.Text);
 			InfoRow(content, "Connected", uptime, colors.Text);
 			if (!m_Status.Error.empty()) {
 				content.Y = Paragraph(content.X, content.Y, content.W, m_Status.Error, colors.Bad, m_Fonts.Small) + content.Gap;
@@ -229,7 +222,7 @@ int32_t application::TrafficPanel(int32_t x, int32_t y, int32_t w) {
 		isChanged = true;
 	}
 	float rate = static_cast<float>(m_Traffic.Rate);
-	if (SliderRow(content, "Rate", rate, 1, static_cast<float>(app::MaxTrafficRate), 0, std::to_string(m_Traffic.Rate) + " /s", isEnabled)) {
+	if (SliderRow(content, "Rate", rate, 1, static_cast<float>(app::MaxTrafficRate), 0, nv::string::Format<"%^ /s">(m_Traffic.Rate), isEnabled)) {
 		m_Traffic.Rate = std::clamp(static_cast<uint32_t>(std::lround(rate)), 1u, app::MaxTrafficRate);
 		isChanged = true;
 	}
@@ -266,27 +259,27 @@ int32_t application::ImpairmentPanel(app::proxy_direction direction, int32_t x, 
 	}
 
 	float loss = value.LossPercent;
-	if (SliderRow(content, "Loss", loss, 0, 100, 3, Printf("%.1f %%", value.LossPercent))) {
+	if (SliderRow(content, "Loss", loss, 0, 100, 3, nv::string::Format<"%.1^ \\%">(value.LossPercent))) {
 		value.LossPercent = std::round(loss * 10) / 10;
 		isChanged = true;
 	}
 	float burst = value.BurstLength;
-	if (SliderRow(content, "Burst", burst, 1, 20, 2, Printf("%.1f", value.BurstLength), value.LossPercent > 0)) {
+	if (SliderRow(content, "Burst", burst, 1, 20, 2, nv::string::Format<"%.1^">(value.BurstLength), value.LossPercent > 0)) {
 		value.BurstLength = std::max(1.0f, std::round(burst * 10) / 10);
 		isChanged = true;
 	}
 	float delay = static_cast<float>(value.DelayMs);
-	if (SliderRow(content, "Delay", delay, 0, 2000, 3, std::to_string(value.DelayMs) + " ms")) {
+	if (SliderRow(content, "Delay", delay, 0, 2000, 3, nv::string::Format<"%^ ms">(value.DelayMs))) {
 		value.DelayMs = static_cast<uint32_t>(std::lround(delay));
 		isChanged = true;
 	}
 	float jitter = static_cast<float>(value.JitterMs);
-	if (SliderRow(content, "Jitter", jitter, 0, 1000, 3, std::to_string(value.JitterMs) + " ms")) {
+	if (SliderRow(content, "Jitter", jitter, 0, 1000, 3, nv::string::Format<"%^ ms">(value.JitterMs))) {
 		value.JitterMs = static_cast<uint32_t>(std::lround(jitter));
 		isChanged = true;
 	}
 	float duplicate = value.DuplicatePercent;
-	if (SliderRow(content, "Duplicate", duplicate, 0, 50, 3, Printf("%.1f %%", value.DuplicatePercent))) {
+	if (SliderRow(content, "Duplicate", duplicate, 0, 50, 3, nv::string::Format<"%.1^ \\%">(value.DuplicatePercent))) {
 		value.DuplicatePercent = std::round(duplicate * 10) / 10;
 		isChanged = true;
 	}
@@ -297,7 +290,7 @@ int32_t application::ImpairmentPanel(app::proxy_direction direction, int32_t x, 
 		isChanged = true;
 	}
 	float queue = static_cast<float>(value.QueueMs);
-	if (SliderRow(content, "Queue", queue, 5, 2000, 2, std::to_string(value.QueueMs) + " ms", value.BandwidthKbps > 0)) {
+	if (SliderRow(content, "Queue", queue, 5, 2000, 2, nv::string::Format<"%^ ms">(value.QueueMs), value.BandwidthKbps > 0)) {
 		value.QueueMs = std::max(5u, static_cast<uint32_t>(std::lround(queue)));
 		isChanged = true;
 	}

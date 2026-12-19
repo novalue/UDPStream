@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 
+#include "Tools/type_string.h"
+
 namespace net {
 
 enum class ip_family : uint8_t { NONE = 0, IPV4 = 4, IPV6 = 6 };
@@ -49,12 +51,9 @@ struct endpoint {
 	// "192.168.1.2:5000", "[2001:db8::1]:5000", or "none".
 	std::string ToString() const {
 		static constexpr char HexDigits[] = "0123456789abcdef";
-		std::string text;
+		nv::string text;
 		if (Family == ip_family::IPV4) {
-			for (size_t index = 0; index < 4; ++index) {
-				if (index != 0) text += '.';
-				text += std::to_string(Address[index]);
-			}
+			text.AppendFormat<"%^.%^.%^.%^">(Address[0], Address[1], Address[2], Address[3]);
 		}
 		else if (Family == ip_family::IPV6) {
 			std::array<uint16_t, 8> groups{};
@@ -93,7 +92,8 @@ struct endpoint {
 		else {
 			return "none";
 		}
-		return text + ':' + std::to_string(Port);
+		text.AppendFormat<":%^">(Port);
+		return std::string(text.View());
 	}
 };
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "app_timer.h"
+#include "Tools/type_string.h"
 
 namespace app {
 
@@ -33,8 +34,8 @@ bool joiner::Start(const join_config& config, std::string& error) {
 		return false;
 	}
 	if (!config.Traffic.IsValid()) {
-		error = "invalid traffic: size " + std::to_string(MinTrafficSize) + " to " + std::to_string(MaxTrafficSize)
-			+ " bytes, rate 1 to " + std::to_string(MaxTrafficRate) + " messages per second";
+		error = nv::string::Format<"invalid traffic: size %^ to %^ bytes, rate 1 to %^ messages per second">(MinTrafficSize, MaxTrafficSize,
+			MaxTrafficRate);
 		return false;
 	}
 	if (MakeCredentials(config.Name, config.Password).size() > net::MaxCredentialsSize) {
@@ -105,11 +106,11 @@ void joiner::Run() {
 	m_StartUs = m_LastSampleUs = net::NowUs();
 	const std::string& server = m_ServerName;
 
-	auto fail = [this](std::string error) {
-		m_Log.Add(error);
+	auto fail = [this](std::string_view error) {
+		m_Log.Add(std::string(error));
 		std::scoped_lock lock(m_Lock);
 		m_Status.State = join_state::DISCONNECTED;
-		m_Status.Error = std::move(error);
+		m_Status.Error = error;
 	};
 
 	net::endpoint address = m_Config.Address;
@@ -117,7 +118,7 @@ void joiner::Run() {
 		SetState(join_state::RESOLVING);
 		int resolveError = 0;
 		address = net::Resolve(m_Config.Host, m_Config.Port, net::ip_family::NONE, resolveError);
-		if (!address.IsValid()) return fail("cannot resolve " + m_Config.Host + " (error " + std::to_string(resolveError) + ")");
+		if (!address.IsValid()) return fail(nv::string::Format<"cannot resolve %^ (error %^)">(m_Config.Host, resolveError));
 	}
 
 	net::client_config clientConfig;
@@ -238,8 +239,8 @@ void joiner::OnConnected(net::client& owner, uint32_t clientId) {
 		if (m_Config.Hosts->Remember(server, identity)) m_Log.Add("first contact with " + server + ": its identity " + Fingerprint(identity) + " is remembered");
 		else m_Log.Add("first contact with " + server + ": its identity " + Fingerprint(identity) + " could not be saved to " + m_Config.Hosts->File().string());
 	}
-	m_Log.Add(std::string(m_HasJoined ? "joined again " : "joined ") + server + " as client " + std::to_string(clientId) + ", server identity "
-		+ Fingerprint(identity));
+	m_Log.Add(std::string(nv::string::Format<"%^ %^ as client %^, server identity %^">(m_HasJoined ? "joined again" : "joined", server, clientId,
+		Fingerprint(identity)).View()));
 	m_HasJoined = true;
 }
 

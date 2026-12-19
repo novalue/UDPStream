@@ -2,28 +2,23 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <limits>
 
 namespace gui {
 
-std::string FormatValue(double value, const graph_options& options) {
+nv::string FormatValue(double value, const graph_options& options) {
 	if (options.Kind == value_kind::RATE) return FormatRate(value);
 	if (options.Kind == value_kind::BYTES) return FormatBytes(value);
-	std::string text = FormatNumber(value, options.Decimals);
-	if (!options.Unit.empty()) {
-		text += ' ';
-		text += options.Unit;
-	}
+	nv::string text = FormatNumber(value, options.Decimals);
+	if (!options.Unit.empty()) text.AppendFormat<" %^">(options.Unit);
 	return text;
 }
 
-std::string FormatDelay(double microseconds) {
-	char text[32];
-	if (microseconds < 1000) std::snprintf(text, sizeof(text), "%.0f \u00B5s", microseconds);
-	else if (microseconds < 1e6) std::snprintf(text, sizeof(text), microseconds < 1e4 ? "%.2f ms" : "%.1f ms", microseconds / 1e3);
-	else std::snprintf(text, sizeof(text), "%.2f s", microseconds / 1e6);
-	return text;
+nv::string FormatDelay(double microseconds) {
+	if (microseconds < 1000) return nv::string::Format<"%.0^ \u00B5s">(microseconds);
+	if (microseconds < 1e4) return nv::string::Format<"%.2^ ms">(microseconds / 1e3);
+	if (microseconds < 1e6) return nv::string::Format<"%.1^ ms">(microseconds / 1e3);
+	return nv::string::Format<"%.2^ s">(microseconds / 1e6);
 }
 
 static double NiceStep(double rough) {
@@ -34,7 +29,7 @@ static double NiceStep(double rough) {
 	return nice * power;
 }
 
-static std::string AxisLabel(double value, double step, const graph_options& options) {
+static nv::string AxisLabel(double value, double step, const graph_options& options) {
 	if (options.Kind != value_kind::NUMBER) return FormatValue(value, options);
 	const int32_t decimals = step >= 1 ? 0 : std::min(6, static_cast<int32_t>(std::ceil(-std::log10(step))));
 	return FormatNumber(value, decimals);
@@ -62,9 +57,9 @@ void LineGraph(ui& context, const rect& area, std::string_view name, std::string
 		const series& line = lines[index];
 		float& hidden = context.State(context.Id(line.Name));
 		isShown[index] = hidden == 0;
-		std::string text(line.Name);
+		nv::string text(line.Name);
 		if (!times.empty() && line.Values != nullptr && !line.Values->empty() && !std::isnan(line.Values->back())) {
-			text += "  " + FormatValue(line.Values->back(), options);
+			text.AppendFormat<"  %^">(FormatValue(line.Values->back(), options));
 		}
 		const int32_t width = context.Px(14) + static_cast<int32_t>(fonts.Small.Measure(text)) + context.Px(14);
 		if (x + width - context.Px(14) > legend.Right()) break;
@@ -139,10 +134,8 @@ void LineGraph(ui& context, const rect& area, std::string_view name, std::string
 	for (float time = 0; time >= -window - 0.01f; time -= timeStep) {
 		const int32_t at = static_cast<int32_t>(xOf(time));
 		target.Fill({ at, plot.Y, thin, plot.H }, colors.Grid);
-		char label[16];
-		if (time == 0) std::snprintf(label, sizeof(label), "now");
-		else if (timeStep >= 60) std::snprintf(label, sizeof(label), "-%.0fm", -time / 60);
-		else std::snprintf(label, sizeof(label), "-%.0fs", -time);
+		const nv::string label = time == 0 ? nv::string("now")
+			: timeStep >= 60 ? nv::string::Format<"-%.0^m">(-time / 60) : nv::string::Format<"-%.0^s">(-time);
 		const int32_t width = context.Px(40);
 		target.Text(fonts.Small, { std::clamp(at - width / 2, plot.X - width / 2, plot.Right() - width), timeLabels.Y, width, timeLabels.H },
 			label, colors.TextDim, time == 0 ? align::RIGHT : align::CENTER);
@@ -210,19 +203,15 @@ void LineGraph(ui& context, const rect& area, std::string_view name, std::string
 		if (nearest > start && std::abs(times[nearest - 1] - time) < std::abs(times[nearest] - time)) --nearest;
 		const float px = xOf(times[nearest]);
 		target.Fill({ static_cast<int32_t>(px), plot.Y, thin, plot.H }, WithAlpha(colors.TextDim, 0xA0));
-		char when[32];
-		std::snprintf(when, sizeof(when), "%.1f s ago", -times[nearest]);
-		std::string tip = when;
+		nv::string tip = nv::string::Format<"%.1^ s ago">(-times[nearest]);
 		for (size_t index = 0; index < lines.size(); ++index) {
 			if (!isShown[index] || lines[index].Values == nullptr || nearest >= lines[index].Values->size()) continue;
 			const float value = (*lines[index].Values)[nearest];
 			if (std::isnan(value)) continue;
 			target.Circle(px, yOf(value), static_cast<float>(context.Px(3.5f)), lines[index].Color);
-			tip += '\n';
-			tip += lines[index].Name;
-			tip += ": " + FormatValue(value, options);
+			tip.AppendFormat<"\n%^: %^">(lines[index].Name, FormatValue(value, options));
 		}
-		context.Tooltip(std::move(tip));
+		context.Tooltip(tip);
 	}
 	context.PopId();
 }
@@ -245,11 +234,11 @@ void DelayHistogram(ui& context, const rect& area, std::string_view name, std::s
 		const rect row = inner.TakeTop(context.Px(17));
 		target.Circle(static_cast<float>(row.X + context.Px(5)), static_cast<float>(row.Y) + static_cast<float>(row.H) / 2,
 			static_cast<float>(context.Px(4)), set.Color);
-		std::string text(set.Name);
+		nv::string text(set.Name);
 		if (set.Histogram != nullptr && set.Histogram->Count() > 0) {
 			const histogram& values = *set.Histogram;
-			text += "   p50 " + FormatDelay(values.PercentileUs(0.5)) + "   p95 " + FormatDelay(values.PercentileUs(0.95)) + "   p99 "
-				+ FormatDelay(values.PercentileUs(0.99)) + "   (" + FormatNumber(static_cast<double>(values.Count()), 0) + ")";
+			text.AppendFormat<"   p50 %^   p95 %^   p99 %^   (%^)">(FormatDelay(values.PercentileUs(0.5)), FormatDelay(values.PercentileUs(0.95)),
+				FormatDelay(values.PercentileUs(0.99)), FormatNumber(static_cast<double>(values.Count()), 0));
 			for (uint32_t index = 0; index < histogram::BucketCount; ++index) {
 				const uint64_t count = values.Bucket(index);
 				if (count == 0) continue;
@@ -318,17 +307,13 @@ void DelayHistogram(ui& context, const rect& area, std::string_view name, std::s
 		const uint32_t bucket = std::min(high, low + static_cast<uint32_t>((context.Input().MouseX - static_cast<float>(plot.X)) * static_cast<float>(bucketCount) / static_cast<float>(plot.W)));
 		const int32_t left = xOf(bucket);
 		target.Fill({ left, plot.Y, std::max(thin, xOf(bucket + 1) - left), plot.H }, WithAlpha(colors.TextDim, 0x30));
-		std::string tip = FormatDelay(histogram::BucketStartUs(bucket)) + " to " + FormatDelay(histogram::BucketStartUs(bucket + 1));
+		nv::string tip = nv::string::Format<"%^ to %^">(FormatDelay(histogram::BucketStartUs(bucket)), FormatDelay(histogram::BucketStartUs(bucket + 1)));
 		for (const distribution& set : sets) {
 			if (set.Histogram == nullptr || set.Histogram->Count() == 0) continue;
-			char share[32];
-			std::snprintf(share, sizeof(share), "%.2f%%", static_cast<double>(set.Histogram->Bucket(bucket)) / static_cast<double>(set.Histogram->Count()) * 100);
-			tip += '\n';
-			tip += set.Name;
-			tip += ": ";
-			tip += share;
+			const double share = static_cast<double>(set.Histogram->Bucket(bucket)) / static_cast<double>(set.Histogram->Count()) * 100;
+			tip.AppendFormat<"\n%^: %.2^\\%">(set.Name, share);
 		}
-		context.Tooltip(std::move(tip));
+		context.Tooltip(tip);
 	}
 	context.PopId();
 }

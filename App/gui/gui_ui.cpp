@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 
 namespace gui {
 
@@ -171,8 +170,8 @@ float ui::TakeWheel(const rect& area) noexcept {
 }
 
 float& ui::State(widget_id id, float initial) {
-	const auto [found, isNew] = m_States.try_emplace(id, initial);
-	return found->second;
+	if (float* found = m_States.Find(id)) return *found;
+	return *m_States.Add(id, initial);
 }
 
 void ui::Label(const rect& area, std::string_view text, color value, align alignment, font* face) {
@@ -537,19 +536,20 @@ void ui::EndScroll(int32_t contentHeight) {
 	const scroll current = m_Scrolls.back();
 	m_Scrolls.pop_back();
 	const rect& area = current.Area;
+	const widget_id barId = current.Id ^ 0x5A5A5A5Aull;
+	// BeginScroll added the offset: taking it adds nothing that would move 'grabbed'.
+	float& grabbed = State(barId);
 	float& offset = State(current.Id);
 	const float before = offset;
 	const float maximum = static_cast<float>(std::max(0, contentHeight - area.H));
 	if (maximum > 0) offset -= TakeWheel(area) * static_cast<float>(Px(60));
 	if (maximum > 0) {
-		const widget_id barId = current.Id ^ 0x5A5A5A5Aull;
 		const int32_t barWidth = Px(6);
 		const rect track{ area.Right() - barWidth - Px(3), area.Y + Px(3), barWidth, area.H - Px(6) };
 		const int32_t thumbHeight = std::max(Px(28), static_cast<int32_t>(static_cast<int64_t>(track.H) * area.H / std::max(1, contentHeight)));
 		const int32_t travel = std::max(1, track.H - thumbHeight);
 		const rect thumb{ track.X, track.Y + static_cast<int32_t>(static_cast<float>(travel) * std::clamp(offset / maximum, 0.0f, 1.0f)), barWidth, thumbHeight };
 		const rect grab{ track.X - Px(4), track.Y, track.W + Px(8), track.H };
-		float& grabbed = State(barId);
 		if (IsMouseOver(grab) && m_Active == 0 && m_Input.IsMousePressed) {
 			m_Active = barId;
 			grabbed = thumb.Contains(m_Input.MouseX, m_Input.MouseY) ? m_Input.MouseY - static_cast<float>(thumb.Y) : static_cast<float>(thumbHeight) / 2;
@@ -599,8 +599,8 @@ int32_t ui::EndPanel(const column& content) {
 }
 
 int32_t ui::PanelHeight(std::string_view name) const {
-	const auto found = m_States.find(Id(name));
-	return found != m_States.end() ? static_cast<int32_t>(found->second) : Px(120);
+	const float* found = m_States.Find(Id(name));
+	return found != nullptr ? static_cast<int32_t>(*found) : Px(120);
 }
 
 rect ui::Panel(const rect& area, std::string_view title) {
@@ -615,42 +615,34 @@ rect ui::Panel(const rect& area, std::string_view title) {
 	return content;
 }
 
-std::string FormatNumber(double value, int32_t decimals) {
-	char text[48];
+nv::string FormatNumber(double value, int32_t decimals) {
 	const double magnitude = std::abs(value);
-	if (magnitude >= 1e9) std::snprintf(text, sizeof(text), "%.1fG", value / 1e9);
-	else if (magnitude >= 1e6) std::snprintf(text, sizeof(text), "%.1fM", value / 1e6);
-	else if (magnitude >= 1e4) std::snprintf(text, sizeof(text), "%.1fk", value / 1e3);
-	else std::snprintf(text, sizeof(text), "%.*f", std::clamp(decimals, 0, 6), value);
-	return text;
+	if (magnitude >= 1e9) return nv::string::Format<"%.1^G">(value / 1e9);
+	if (magnitude >= 1e6) return nv::string::Format<"%.1^M">(value / 1e6);
+	if (magnitude >= 1e4) return nv::string::Format<"%.1^k">(value / 1e3);
+	return nv::string::Format<"%.*^">(std::clamp(decimals, 0, 6), value);
 }
 
-std::string FormatRate(double bytesPerSecond) {
-	char text[48];
+nv::string FormatRate(double bytesPerSecond) {
 	const double bits = bytesPerSecond * 8;
-	if (bits >= 1e9) std::snprintf(text, sizeof(text), "%.2f Gbit/s", bits / 1e9);
-	else if (bits >= 1e6) std::snprintf(text, sizeof(text), "%.2f Mbit/s", bits / 1e6);
-	else if (bits >= 1e3) std::snprintf(text, sizeof(text), "%.1f kbit/s", bits / 1e3);
-	else std::snprintf(text, sizeof(text), "%.0f bit/s", bits);
-	return text;
+	if (bits >= 1e9) return nv::string::Format<"%.2^ Gbit/s">(bits / 1e9);
+	if (bits >= 1e6) return nv::string::Format<"%.2^ Mbit/s">(bits / 1e6);
+	if (bits >= 1e3) return nv::string::Format<"%.1^ kbit/s">(bits / 1e3);
+	return nv::string::Format<"%.0^ bit/s">(bits);
 }
 
-std::string FormatBytes(double bytes) {
-	char text[48];
-	if (bytes >= 1e9) std::snprintf(text, sizeof(text), "%.2f GB", bytes / 1e9);
-	else if (bytes >= 1e6) std::snprintf(text, sizeof(text), "%.2f MB", bytes / 1e6);
-	else if (bytes >= 1e3) std::snprintf(text, sizeof(text), "%.1f kB", bytes / 1e3);
-	else std::snprintf(text, sizeof(text), "%.0f B", bytes);
-	return text;
+nv::string FormatBytes(double bytes) {
+	if (bytes >= 1e9) return nv::string::Format<"%.2^ GB">(bytes / 1e9);
+	if (bytes >= 1e6) return nv::string::Format<"%.2^ MB">(bytes / 1e6);
+	if (bytes >= 1e3) return nv::string::Format<"%.1^ kB">(bytes / 1e3);
+	return nv::string::Format<"%.0^ B">(bytes);
 }
 
-std::string FormatDuration(double seconds) {
-	char text[48];
+nv::string FormatDuration(double seconds) {
 	const int64_t whole = static_cast<int64_t>(std::max(0.0, seconds));
-	if (whole < 60) std::snprintf(text, sizeof(text), "%lld s", static_cast<long long>(whole));
-	else if (whole < 3600) std::snprintf(text, sizeof(text), "%lld:%02lld", static_cast<long long>(whole / 60), static_cast<long long>(whole % 60));
-	else std::snprintf(text, sizeof(text), "%lld:%02lld:%02lld", static_cast<long long>(whole / 3600), static_cast<long long>(whole / 60 % 60), static_cast<long long>(whole % 60));
-	return text;
+	if (whole < 60) return nv::string::Format<"%^ s">(whole);
+	if (whole < 3600) return nv::string::Format<"%^:%>_02^">(whole / 60, whole % 60);
+	return nv::string::Format<"%^:%>_02^:%>_02^">(whole / 3600, whole / 60 % 60, whole % 60);
 }
 
 } // namespace gui

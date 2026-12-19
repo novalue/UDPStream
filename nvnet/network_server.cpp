@@ -9,10 +9,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "Tools/type_map.h"
 #include "Tools/type_mutex.h"
 
 namespace net {
@@ -213,8 +213,8 @@ struct server_state final : io_handler {
 	// Entries with packets in Staged.
 	std::vector<std::shared_ptr<session_entry>> Staging;
 	// CookieHash of each entry's AUTH -> its ClientId: a repeated AUTH finds its session.
-	std::unordered_map<uint64_t, uint32_t> Handshakes;
-	std::unordered_map<tcp_connection*, connection_record> Connections;
+	nv::map<uint64_t, uint32_t, nv::MapKind::Unordered> Handshakes;
+	nv::map<tcp_connection*, connection_record, nv::MapKind::Unordered> Connections;
 	key_period CurrentPeriod;
 	key_period PreviousPeriod;
 	uint64_t NextTickUs = 0;
@@ -587,7 +587,7 @@ void server_state::Stop() {
 	for (const auto& [pointer, record] : Connections) connections.push_back(record.Connection);
 	for (const std::shared_ptr<tcp_connection>& connection : connections) connection->Close(true);
 	const uint64_t lingerEndUs = NowUs() + MsToUs(Config.Io.LingerMs);
-	while (!Connections.empty() && NowUs() < lingerEndUs) Loop->RunOnce(10);
+	while (!Connections.IsEmpty() && NowUs() < lingerEndUs) Loop->RunOnce(10);
 	// What came meanwhile is for closed sessions.
 	for (const std::shared_ptr<session_entry>& entry : Staging) entry->Staged.clear();
 	Staging.clear();
@@ -684,8 +684,8 @@ void server_state::RemoveActive(size_t index) {
 	freed.Generation = nextGeneration < GenerationLimit ? static_cast<uint32_t>(nextGeneration) : 1;
 	FreeSlots.push_back(slotIndex);
 
-	const auto handshake = Handshakes.find(entry->CookieHash);
-	if (handshake != Handshakes.end() && handshake->second == entry->ClientId) Handshakes.erase(handshake);
+	const uint32_t* handshake = Handshakes.Find(entry->CookieHash);
+	if (handshake && *handshake == entry->ClientId) Handshakes.Remove(entry->CookieHash);
 	// After the REJECT or DISCONNECT queued on it.
 	if (entry->Connection) entry->Connection->Close(true);
 	SessionCount.fetch_sub(1, std::memory_order_relaxed);
@@ -732,8 +732,8 @@ void server_state::OnConnected(const std::shared_ptr<tcp_connection>& connection
 		connection->Close(false);
 		return;
 	}
-	Connections[connection.get()] = { connection, NowUs() };
-	ConnectionCount.store(static_cast<uint32_t>(Connections.size()), std::memory_order_relaxed);
+	Connections.AddOrReplace(connection.get(), connection_record{ connection, NowUs() });
+	ConnectionCount.store(static_cast<uint32_t>(Connections.Size()), std::memory_order_relaxed);
 }
 
 void server_state::OnDisconnected(tcp_connection& connection, disconnect_reason reason) {
@@ -750,8 +750,8 @@ void server_state::OnDisconnected(tcp_connection& connection, disconnect_reason 
 			entry->Staged.emplace_back().Closing = closeReason;
 		}
 	}
-	Connections.erase(&connection);
-	ConnectionCount.store(static_cast<uint32_t>(Connections.size()), std::memory_order_relaxed);
+	Connections.Remove(&connection);
+	ConnectionCount.store(static_cast<uint32_t>(Connections.Size()), std::memory_order_relaxed);
 }
 
 void server_state::Receive(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection) {
@@ -826,9 +826,8 @@ void server_state::ReceiveAuth(transport_type transport, const endpoint& from, s
 
 	// The same AUTH again: its PENDING or ACCEPT answer was lost. The session answers it, sealed, so a copy replayed by
 	// someone else gets them nothing. Looked up before the cookie, which may have expired meanwhile.
-	const auto repeated = Handshakes.find(auth.CookieHash);
-	if (repeated != Handshakes.end()) {
-		session_entry* entry = FindOnIo(repeated->second);
+	if (const uint32_t* repeated = Handshakes.Find(auth.CookieHash)) {
+		session_entry* entry = FindOnIo(*repeated);
 		const bool isSameAuth = entry && entry->Address == from && entry->Transport == transport && entry->ClientKey == clientKey
 			&& entry->Connection.get() == connection;
 		if (isSameAuth) {
@@ -847,9 +846,9 @@ void server_state::ReceiveAuth(transport_type transport, const endpoint& from, s
 
 	std::shared_ptr<tcp_connection> sharedConnection;
 	if (connection) {
-		const auto record = Connections.find(connection);
-		if (record == Connections.end()) return;
-		sharedConnection = record->second.Connection;
+		const connection_record* record = Connections.Find(connection);
+		if (record == nullptr) return;
+		sharedConnection = record->Connection;
 	}
 
 	// The key exchange and the credentials are left to a worker: the I/O thread only checked the cookie.
@@ -872,7 +871,7 @@ void server_state::ReceiveAuth(transport_type transport, const endpoint& from, s
 		taken.Entry = entry;
 	}
 	Active.push_back(entry);
-	Handshakes.emplace(auth.CookieHash, clientId);
+	Handshakes.Add(auth.CookieHash, clientId);
 	SessionCount.fetch_add(1, std::memory_order_relaxed);
 	if (connection) connection->Tag = clientId;
 

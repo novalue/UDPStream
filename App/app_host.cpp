@@ -1,6 +1,9 @@
 #include "app_host.h"
 
+#include <algorithm>
+
 #include "app_traffic.h"
+#include "Tools/type_string.h"
 
 namespace app {
 
@@ -33,7 +36,7 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	int resolveError = 0;
 	const net::endpoint address = net::Resolve(config.BindHost, config.Port, net::ip_family::NONE, resolveError);
 	if (!address.IsValid()) {
-		error = "cannot resolve " + config.BindHost + " (error " + std::to_string(resolveError) + ")";
+		error = nv::string::Format<"cannot resolve %^ (error %^)">(config.BindHost, resolveError);
 		return false;
 	}
 
@@ -45,7 +48,7 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	m_Config = config;
 	m_Server = std::make_unique<net::server>(*this, identity, serverConfig);
 	if (!m_Server->Start()) {
-		error = "cannot open the server's sockets on " + address.ToString() + " (error " + std::to_string(m_Server->LastError()) + ")";
+		error = nv::string::Format<"cannot open the server's sockets on %^ (error %^)">(address.ToString(), m_Server->LastError());
 		m_Server.reset();
 		return false;
 	}
@@ -77,7 +80,7 @@ void host::Stop() {
 	m_Server.reset();
 	{
 		std::scoped_lock lock(m_Lock);
-		m_Peers.clear();
+		m_Peers.Clear();
 	}
 	m_Log.Add("server stopped");
 }
@@ -99,18 +102,31 @@ net::server_stats host::Stats() const noexcept {
 }
 
 void host::Peers(std::vector<peer_info>& output) const {
+	struct join_key {
+		uint64_t ConnectedUs;
+		uint32_t ClientId;
+		const peer_info* Info;
+	};
 	output.clear();
+	std::vector<join_key> order;
 	std::scoped_lock lock(m_Lock);
+	order.reserve(m_Peers.Size());
 	for (const auto& [clientId, value] : m_Peers) {
-		if (value.IsConnected) output.push_back(value.Info);
+		if (value.IsConnected) order.push_back({ value.Info.ConnectedUs, clientId, &value.Info });
 	}
+	// In the order they joined. Sorting the keys, not the copies: a peer_info is too large to move around.
+	std::sort(order.begin(), order.end(), [](const join_key& left, const join_key& right) {
+		return left.ConnectedUs != right.ConnectedUs ? left.ConnectedUs < right.ConnectedUs : left.ClientId < right.ClientId;
+	});
+	output.reserve(order.size());
+	for (const join_key& key : order) output.push_back(*key.Info);
 }
 
 bool host::PeerHistory(uint32_t clientId, std::vector<sample>& output) const {
 	std::scoped_lock lock(m_Lock);
-	const auto found = m_Peers.find(clientId);
-	if (found == m_Peers.end()) return false;
-	found->second.History.CopyTo(output);
+	const peer* found = m_Peers.Find(clientId);
+	if (found == nullptr) return false;
+	found->History.CopyTo(output);
 	return true;
 }
 
@@ -128,7 +144,7 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 	const size_t separator = credentials.find('\n');
 	const std::string_view name = credentials.substr(0, separator);
 	const std::string_view password = separator == std::string_view::npos ? std::string_view{} : credentials.substr(separator + 1);
-	const std::string shownName = name.empty() ? "client " + std::to_string(clientId) : std::string(name);
+	const std::string shownName = name.empty() ? std::string(nv::string::Format<"client %^">(clientId).View()) : std::string(name);
 	const char* transport = request.Transport == net::transport_type::UDP ? "UDP" : "TCP";
 
 	if (!m_Config.Password.empty() && !SameText(password, m_Config.Password)) {
@@ -138,7 +154,7 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 	}
 	{
 		std::scoped_lock lock(m_Lock);
-		peer& entry = m_Peers[clientId];
+		peer& entry = m_Peers.FindOrAdd(clientId);
 		entry.Info.ClientId = clientId;
 		entry.Info.Name = shownName;
 		entry.Info.Address = request.Address;
@@ -151,11 +167,11 @@ void host::OnConnected(net::server&, uint32_t clientId) {
 	std::string text;
 	{
 		std::scoped_lock lock(m_Lock);
-		const auto found = m_Peers.find(clientId);
-		if (found == m_Peers.end()) return;
-		found->second.IsConnected = true;
-		found->second.Info.ConnectedUs = net::NowUs();
-		const peer_info& info = found->second.Info;
+		peer* found = m_Peers.Find(clientId);
+		if (found == nullptr) return;
+		found->IsConnected = true;
+		found->Info.ConnectedUs = net::NowUs();
+		const peer_info& info = found->Info;
 		text = info.Name + " joined from " + info.Address.ToString() + (info.Transport == net::transport_type::UDP ? " over UDP" : " over TCP");
 	}
 	m_Log.Add(std::move(text));
@@ -170,10 +186,10 @@ void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason rea
 	std::string text;
 	{
 		std::scoped_lock lock(m_Lock);
-		const auto found = m_Peers.find(clientId);
-		if (found == m_Peers.end()) return;
-		if (found->second.IsConnected) text = found->second.Info.Name + " left: " + std::string(net::NameOf(reason));
-		m_Peers.erase(found);
+		const peer* found = m_Peers.Find(clientId);
+		if (found == nullptr) return;
+		if (found->IsConnected) text = found->Info.Name + " left: " + std::string(net::NameOf(reason));
+		m_Peers.Remove(clientId);
 	}
 	if (!text.empty()) m_Log.Add(std::move(text));
 }
@@ -211,9 +227,9 @@ void host::RunSampler() {
 		uint32_t clocks = 0;
 		std::scoped_lock lock(m_Lock);
 		for (size_t index = 0; index < clientIds.size(); ++index) {
-			const auto found = clientIds[index] != 0 ? m_Peers.find(clientIds[index]) : m_Peers.end();
-			if (found == m_Peers.end()) continue;
-			peer& entry = found->second;
+			peer* found = clientIds[index] != 0 ? m_Peers.Find(clientIds[index]) : nullptr;
+			if (found == nullptr) continue;
+			peer& entry = *found;
 			sample value;
 			value.TimeUs = total.TimeUs;
 			entry.Sampler.Take(value, stats[index].Link, stats[index].RttUs, nowUs);

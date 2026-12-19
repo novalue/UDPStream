@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include "app_local.h"
 #include "app_proxy.h"
 #include "app_store.h"
+#include "Tools/type_string.h"
 
 using namespace app;
 
@@ -26,7 +28,7 @@ static void OnInterrupt(int) {
 	g_IsInterrupted = 1;
 }
 
-static const char* const Usage =
+static constexpr nv::FormatLiteral Usage =
 	"nvnet_cli: a server, a client, or a network impairment proxy\n"
 	"\n"
 	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P]\n"
@@ -54,7 +56,7 @@ static const char* const Usage =
 	"  --quiet         no line per second\n"
 	"\n"
 	"The server's identity is kept in server.key, the identities of the servers joined in known_hosts, in:\n"
-	"  %s\n";
+	"  %^\n";
 
 struct options {
 	std::vector<std::string> Positional;
@@ -161,17 +163,24 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 		return false;
 	}
 	if (parsed.Traffic.IsEnabled && !parsed.Traffic.IsValid()) {
-		error = "traffic out of range: size 32 to 65536, rate up to " + std::to_string(MaxTrafficRate);
+		error = nv::string::Format<"traffic out of range: size 32 to 65536, rate up to %^">(MaxTrafficRate);
 		return false;
 	}
 	return true;
 }
 
-static std::string Rate(double bytesPerSecond) {
-	char text[32];
-	if (bytesPerSecond >= 1e6) std::snprintf(text, sizeof(text), "%.2f MB/s", bytesPerSecond / 1e6);
-	else std::snprintf(text, sizeof(text), "%.1f kB/s", bytesPerSecond / 1e3);
-	return text;
+static nv::string Rate(double bytesPerSecond) {
+	if (bytesPerSecond >= 1e6) return nv::string::Format<"%.2^ MB/s">(bytesPerSecond / 1e6);
+	return nv::string::Format<"%.1^ kB/s">(bytesPerSecond / 1e3);
+}
+
+// What printf's '+' flag adds: -0 keeps its own sign.
+static const char* PlusSign(double value) {
+	return std::signbit(value) ? "" : "+";
+}
+
+static void Print(std::string_view text) {
+	std::fwrite(text.data(), 1, text.size(), stdout);
 }
 
 static double Seconds(uint64_t fromUs) {
@@ -187,7 +196,9 @@ public:
 		m_Events.clear();
 		m_LastEvent = m_Log.CopySince(m_LastEvent, m_Events);
 		for (const event_log::event& value : m_Events) {
-			std::printf("%7.2fs  %s\n", value.TimeUs >= m_StartUs ? static_cast<double>(value.TimeUs - m_StartUs) / 1e6 : 0.0, value.Text.c_str());
+			// At least 7 wide, as printf's %7.2f: a longer value would lose its first digits.
+			const nv::string seconds = nv::string::Format<"%.2^">(value.TimeUs >= m_StartUs ? static_cast<double>(value.TimeUs - m_StartUs) / 1e6 : 0.0);
+			Print(nv::string::Format<"%>*^s  %^\n">((std::max)(uint64_t{ 7 }, seconds.Size()), seconds, value.Text));
 		}
 		std::fflush(stdout);
 	}
@@ -218,56 +229,44 @@ private:
 
 static void PrintJoin(uint64_t second, const join_status& status, const std::vector<sample>& samples, const traffic_totals& previous) {
 	const sample value = Average(samples, 10);
-	std::string line = std::to_string(second) + "s " + NameOf(status.State);
-	char text[256];
+	nv::string line = nv::string::Format<"%^s %^">(second, NameOf(status.State));
 	if (status.State == join_state::CONNECTED) {
-		std::snprintf(text, sizeof(text), " | rtt %.1f ms", value.RttMs);
-		line += text;
+		line.AppendFormat<" | rtt %.1^ ms">(value.RttMs);
 		if (value.HasClock) {
-			std::snprintf(text, sizeof(text), " (up %.1f, down %.1f) | clock %+.3f ms", value.OutboundDelayMs, value.InboundDelayMs, value.OffsetMs);
-			line += text;
-			if (value.HasDrift) {
-				std::snprintf(text, sizeof(text), " %+.1f ppm", value.DriftPpm);
-				line += text;
-			}
+			line.AppendFormat<" (up %.1^, down %.1^) | clock %^%.3^ ms">(value.OutboundDelayMs, value.InboundDelayMs, PlusSign(value.OffsetMs),
+				value.OffsetMs);
+			if (value.HasDrift) line.AppendFormat<" %^%.1^ ppm">(PlusSign(value.DriftPpm), value.DriftPpm);
 		}
-		line += " | out " + Rate(value.SendRate) + " in " + Rate(value.ReceiveRate);
-		if (status.Address.IsValid() && value.TargetRate > 0) line += " allowed " + Rate(value.TargetRate);
-		std::snprintf(text, sizeof(text), " | packets lost %.1f%%", value.LossPercent);
-		line += text;
+		line.AppendFormat<" | out %^ in %^">(Rate(value.SendRate), Rate(value.ReceiveRate));
+		if (status.Address.IsValid() && value.TargetRate > 0) line.AppendFormat<" allowed %^">(Rate(value.TargetRate));
+		line.AppendFormat<" | packets lost %.1^\\%">(value.LossPercent);
 	}
 	if (status.Traffic.IsEnabled) {
 		const uint64_t sent = status.Totals.Sent - previous.Sent;
 		const uint64_t echoed = status.Totals.Echoed - previous.Echoed;
 		const uint64_t lost = status.Totals.Lost - previous.Lost;
 		const double lossPercent = echoed + lost != 0 ? 100.0 * static_cast<double>(lost) / static_cast<double>(echoed + lost) : 0.0;
-		std::snprintf(text, sizeof(text), " | %s %llu sent %llu echoed, %.1f%% lost", TrafficTypeName(status.Traffic.Type),
-			static_cast<unsigned long long>(sent), static_cast<unsigned long long>(echoed), lossPercent);
-		line += text;
-		if (value.Echoes != 0) {
-			std::snprintf(text, sizeof(text), ", echo %.1f/%.1f/%.1f ms (p50/p95/max)", value.EchoP50Ms, value.EchoP95Ms, value.EchoMaxMs);
-			line += text;
-		}
-		if (status.Totals.Refused != previous.Refused) line += ", " + std::to_string(status.Totals.Refused - previous.Refused) + " refused";
+		line.AppendFormat<" | %^ %^ sent %^ echoed, %.1^\\% lost">(TrafficTypeName(status.Traffic.Type), sent, echoed, lossPercent);
+		if (value.Echoes != 0) line.AppendFormat<", echo %.1^/%.1^/%.1^ ms (p50/p95/max)">(value.EchoP50Ms, value.EchoP95Ms, value.EchoMaxMs);
+		if (status.Totals.Refused != previous.Refused) line.AppendFormat<", %^ refused">(status.Totals.Refused - previous.Refused);
 	}
-	std::printf("%s\n", line.c_str());
+	line += '\n';
+	Print(line);
 	std::fflush(stdout);
 }
 
 static void PrintTotals(const join_status& status, const join_histograms& histograms) {
 	const traffic_totals& totals = status.Totals;
-	std::printf("traffic: %llu sent, %llu echoed, %llu lost, %llu late, %llu reordered, %llu duplicated, %llu refused\n",
-		static_cast<unsigned long long>(totals.Sent), static_cast<unsigned long long>(totals.Echoed), static_cast<unsigned long long>(totals.Lost),
-		static_cast<unsigned long long>(totals.Late), static_cast<unsigned long long>(totals.Reordered),
-		static_cast<unsigned long long>(totals.Duplicates), static_cast<unsigned long long>(totals.Refused));
+	Print(nv::string::Format<"traffic: %^ sent, %^ echoed, %^ lost, %^ late, %^ reordered, %^ duplicated, %^ refused\n">(totals.Sent, totals.Echoed,
+		totals.Lost, totals.Late, totals.Reordered, totals.Duplicates, totals.Refused));
 	if (histograms.RoundTrips.Count() != 0) {
-		std::printf("round trip: p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, p99.9 %.2f ms\n", histograms.RoundTrips.PercentileUs(0.5) / 1000,
+		Print(nv::string::Format<"round trip: p50 %.2^ ms, p95 %.2^ ms, p99 %.2^ ms, p99.9 %.2^ ms\n">(histograms.RoundTrips.PercentileUs(0.5) / 1000,
 			histograms.RoundTrips.PercentileUs(0.95) / 1000, histograms.RoundTrips.PercentileUs(0.99) / 1000,
-			histograms.RoundTrips.PercentileUs(0.999) / 1000);
+			histograms.RoundTrips.PercentileUs(0.999) / 1000));
 	}
 	if (histograms.Up.Count() != 0) {
-		std::printf("one way: up p50 %.2f ms p99 %.2f ms, down p50 %.2f ms p99 %.2f ms\n", histograms.Up.PercentileUs(0.5) / 1000,
-			histograms.Up.PercentileUs(0.99) / 1000, histograms.Down.PercentileUs(0.5) / 1000, histograms.Down.PercentileUs(0.99) / 1000);
+		Print(nv::string::Format<"one way: up p50 %.2^ ms p99 %.2^ ms, down p50 %.2^ ms p99 %.2^ ms\n">(histograms.Up.PercentileUs(0.5) / 1000,
+			histograms.Up.PercentileUs(0.99) / 1000, histograms.Down.PercentileUs(0.5) / 1000, histograms.Down.PercentileUs(0.99) / 1000));
 	}
 }
 
@@ -276,34 +275,28 @@ static void PrintHost(uint64_t second, host& server, std::vector<peer_info>& pee
 	std::vector<sample> total;
 	server.TotalHistory(total);
 	const sample value = Average(total, 10);
-	std::printf("%llus %zu client%s | in %s out %s | %.0f msg/s in, %.0f out\n", static_cast<unsigned long long>(second), peers.size(),
-		peers.size() == 1 ? "" : "s", Rate(value.ReceiveRate).c_str(), Rate(value.SendRate).c_str(), value.MessagesReceivedRate,
-		value.MessagesSentRate);
+	Print(nv::string::Format<"%^s %^ client%^ | in %^ out %^ | %.0^ msg/s in, %.0^ out\n">(second, peers.size(), peers.size() == 1 ? "" : "s",
+		Rate(value.ReceiveRate), Rate(value.SendRate), value.MessagesReceivedRate, value.MessagesSentRate));
 	for (const peer_info& peer : peers) {
-		std::printf("    %s %s %s | rtt %.1f ms | in %s out %s | packets lost %.1f%%\n", peer.Name.c_str(), peer.Address.ToString().c_str(),
-			peer.Transport == net::transport_type::UDP ? "UDP" : "TCP", peer.Last.RttMs, Rate(peer.Last.ReceiveRate).c_str(),
-			Rate(peer.Last.SendRate).c_str(), peer.Last.LossPercent);
+		Print(nv::string::Format<"    %^ %^ %^ | rtt %.1^ ms | in %^ out %^ | packets lost %.1^\\%\n">(peer.Name, peer.Address.ToString(),
+			peer.Transport == net::transport_type::UDP ? "UDP" : "TCP", peer.Last.RttMs, Rate(peer.Last.ReceiveRate), Rate(peer.Last.SendRate),
+			peer.Last.LossPercent));
 	}
 	std::fflush(stdout);
 }
 
 static void PrintProxy(uint64_t second, const proxy& relay, path_counters previous[2]) {
-	std::string line = std::to_string(second) + "s proxy " + std::to_string(relay.Clients()) + " client" + (relay.Clients() == 1 ? "" : "s");
+	nv::string line = nv::string::Format<"%^s proxy %^ client%^">(second, relay.Clients(), relay.Clients() == 1 ? "" : "s");
 	const char* const names[2] = { "up", "down" };
 	for (int index = 0; index < 2; ++index) {
 		const path_counters now = relay.Counters(static_cast<proxy_direction>(index));
-		char text[160];
-		std::snprintf(text, sizeof(text), " | %s %llu in, %llu out (%s), %llu lost, %llu overflowed, %llu duplicated", names[index],
-			static_cast<unsigned long long>(now.Received - previous[index].Received),
-			static_cast<unsigned long long>(now.Forwarded - previous[index].Forwarded),
-			Rate(static_cast<double>(now.BytesForwarded - previous[index].BytesForwarded)).c_str(),
-			static_cast<unsigned long long>(now.Lost - previous[index].Lost),
-			static_cast<unsigned long long>(now.Overflowed - previous[index].Overflowed),
-			static_cast<unsigned long long>(now.Duplicated - previous[index].Duplicated));
-		line += text;
+		line.AppendFormat<" | %^ %^ in, %^ out (%^), %^ lost, %^ overflowed, %^ duplicated">(names[index], now.Received - previous[index].Received,
+			now.Forwarded - previous[index].Forwarded, Rate(static_cast<double>(now.BytesForwarded - previous[index].BytesForwarded)),
+			now.Lost - previous[index].Lost, now.Overflowed - previous[index].Overflowed, now.Duplicated - previous[index].Duplicated);
 		previous[index] = now;
 	}
-	std::printf("%s\n", line.c_str());
+	line += '\n';
+	Print(line);
 	std::fflush(stdout);
 }
 
@@ -320,8 +313,8 @@ static host_config MakeHostConfig(const options& parsed, uint16_t defaultPort) {
 static net::crypto::identity_key LoadServerIdentity() {
 	std::string warning;
 	net::crypto::identity_key identity = LoadIdentity(warning);
-	if (!warning.empty()) std::printf("warning: %s\n", warning.c_str());
-	std::printf("server identity %s\n", Fingerprint(identity.Public()).c_str());
+	if (!warning.empty()) Print(nv::string::Format<"warning: %^\n">(warning));
+	Print(nv::string::Format<"server identity %^\n">(Fingerprint(identity.Public())));
 	return identity;
 }
 
@@ -330,7 +323,7 @@ static int RunServer(const options& parsed) {
 	host server(log);
 	std::string error;
 	if (!server.Start(MakeHostConfig(parsed, DefaultPort), LoadServerIdentity(), error)) {
-		std::printf("error: %s\n", error.c_str());
+		Print(nv::string::Format<"error: %^\n">(error));
 		return 1;
 	}
 	runner run(log, parsed);
@@ -357,17 +350,17 @@ static int FinishJoin(joiner& join, runner& run) {
 
 static int RunClient(const options& parsed) {
 	if (parsed.Positional.size() != 1) {
-		std::printf("error: client needs the server, HOST[:PORT]\n");
+		Print("error: client needs the server, HOST[:PORT]\n");
 		return 2;
 	}
 	join_config config;
 	if (!ParseHostPort(parsed.Positional[0], config.Host, config.Port)) {
-		std::printf("error: %s is not HOST[:PORT]\n", parsed.Positional[0].c_str());
+		Print(nv::string::Format<"error: %^ is not HOST[:PORT]\n">(parsed.Positional[0]));
 		return 2;
 	}
 	known_hosts hosts;
 	if (parsed.IsForget && hosts.Forget(HostName(config.Host, config.Port))) {
-		std::printf("forgot the identity of %s\n", HostName(config.Host, config.Port).c_str());
+		Print(nv::string::Format<"forgot the identity of %^\n">(HostName(config.Host, config.Port)));
 	}
 	config.Transport = parsed.IsTcp ? net::transport_type::TCP : net::transport_type::UDP;
 	config.Name = parsed.Name;
@@ -379,7 +372,7 @@ static int RunClient(const options& parsed) {
 	joiner join(log);
 	std::string error;
 	if (!join.Start(config, error)) {
-		std::printf("error: %s\n", error.c_str());
+		Print(nv::string::Format<"error: %^\n">(error));
 		return 1;
 	}
 	runner run(log, parsed);
@@ -399,21 +392,21 @@ static int RunClient(const options& parsed) {
 
 static int RunProxy(const options& parsed) {
 	if (parsed.Positional.size() != 2) {
-		std::printf("error: proxy needs the port to listen on and the server, HOST[:PORT]\n");
+		Print("error: proxy needs the port to listen on and the server, HOST[:PORT]\n");
 		return 2;
 	}
 	double listenPort = 0;
 	std::string host;
 	uint16_t port = DefaultPort;
 	if (!ParseNumber(parsed.Positional[0], listenPort) || listenPort > 65535 || !ParseHostPort(parsed.Positional[1], host, port)) {
-		std::printf("error: proxy LISTEN_PORT SERVER_HOST[:PORT]\n");
+		Print("error: proxy LISTEN_PORT SERVER_HOST[:PORT]\n");
 		return 2;
 	}
 	int resolveError = 0;
 	proxy_config config;
 	config.Server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
 	if (!config.Server.IsValid()) {
-		std::printf("error: cannot resolve %s (error %d)\n", host.c_str(), resolveError);
+		Print(nv::string::Format<"error: cannot resolve %^ (error %^)\n">(host, resolveError));
 		return 1;
 	}
 	config.Listen = net::Resolve(parsed.Bind, static_cast<uint16_t>(listenPort), config.Server.Family, resolveError);
@@ -429,10 +422,10 @@ static int RunProxy(const options& parsed) {
 	proxy relay;
 	std::string error;
 	if (!relay.Start(config, error)) {
-		std::printf("error: %s\n", error.c_str());
+		Print(nv::string::Format<"error: %^\n">(error));
 		return 1;
 	}
-	std::printf("proxy on %s to %s\n", relay.Address().ToString().c_str(), config.Server.ToString().c_str());
+	Print(nv::string::Format<"proxy on %^ to %^\n">(relay.Address().ToString(), config.Server.ToString()));
 	event_log log;
 	runner run(log, parsed);
 	path_counters previous[2];
@@ -458,10 +451,10 @@ static int RunLocal(const options& parsed) {
 	local_node node(log);
 	std::string error;
 	if (!node.Start(config, LoadServerIdentity(), error)) {
-		std::printf("error: %s\n", error.c_str());
+		Print(nv::string::Format<"error: %^\n">(error));
 		return 1;
 	}
-	if (node.Proxy.IsRunning()) std::printf("proxy on %s\n", node.Proxy.Address().ToString().c_str());
+	if (node.Proxy.IsRunning()) Print(nv::string::Format<"proxy on %^\n">(node.Proxy.Address().ToString()));
 	runner run(log, parsed);
 	std::vector<sample> samples;
 	traffic_totals previous;
@@ -483,13 +476,13 @@ static int RunLocal(const options& parsed) {
 int main(int argc, char** argv) {
 	const std::string mode = argc >= 2 ? argv[1] : "";
 	if (mode != "server" && mode != "client" && mode != "proxy" && mode != "local") {
-		std::printf(Usage, ConfigDirectory().string().c_str());
+		Print(nv::string::Format<Usage>(ConfigDirectory().string()));
 		return mode.empty() || mode == "--help" || mode == "-h" ? 0 : 2;
 	}
 	options parsed;
 	std::string error;
 	if (!ParseOptions(argc, argv, parsed, error)) {
-		std::printf("error: %s\n", error.c_str());
+		Print(nv::string::Format<"error: %^\n">(error));
 		return 2;
 	}
 	std::signal(SIGINT, OnInterrupt);

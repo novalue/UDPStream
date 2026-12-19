@@ -7,6 +7,8 @@
 #include <fstream>
 #include <system_error>
 
+#include "Tools/type_string.h"
+
 namespace app {
 
 static std::filesystem::path EnvironmentPath(const char* name) {
@@ -193,7 +195,7 @@ std::string HostName(std::string_view host, uint16_t port) {
 	std::string name(host);
 	std::transform(name.begin(), name.end(), name.begin(), [](char value) { return value >= 'A' && value <= 'Z' ? char(value - 'A' + 'a') : value; });
 	if (name.find(':') != std::string::npos && name.front() != '[') name = '[' + name + ']';
-	return name + ':' + std::to_string(port);
+	return std::string(nv::string::Format<"%^:%^">(name, port).View());
 }
 
 static bool ParsePort(std::string_view text, uint16_t& port) {

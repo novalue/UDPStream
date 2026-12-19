@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "Tools/type_string.h"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -72,7 +74,7 @@ public:
 		m_Window = CreateWindowExW(0, windowClass.lpszClassName, Widen(title).c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 			frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, this);
 		if (m_Window == nullptr) {
-			error = "cannot create the window (error " + std::to_string(GetLastError()) + ")";
+			error = nv::string::Format<"cannot create the window (error %^)">(GetLastError());
 			return false;
 		}
 		const UINT dpi = GetDpiForWindow(m_Window);

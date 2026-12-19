@@ -6,7 +6,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -15,6 +14,7 @@
 
 #include "app_stats.h"
 #include "network_server.h"
+#include "Tools/type_map.h"
 
 namespace app {
 
@@ -93,7 +93,7 @@ private:
 	std::unique_ptr<net::server> m_Server;
 
 	mutable std::mutex m_Lock;
-	std::map<uint32_t, peer> m_Peers;
+	nv::map<uint32_t, peer, nv::MapKind::Unordered> m_Peers;
 	history m_Total;
 
 	std::thread m_Sampler;

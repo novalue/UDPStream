@@ -48,9 +48,9 @@ static constexpr uint32_t RangeValues[] = { 30, 60, 300 };
 
 application::application() {
 	m_Forms[0].Name = "local";
-	m_Forms[1].Port = std::to_string(app::DefaultPort);
+	m_Forms[1].Port = nv::string::From(app::DefaultPort);
 	m_Forms[2].Server = "127.0.0.1";
-	m_Forms[3].Server = "127.0.0.1:" + std::to_string(app::DefaultPort);
+	m_Forms[3].Server = nv::string::Format<"127.0.0.1:%^">(app::DefaultPort);
 	m_SteadyBaseUs = net::NowUs();
 	m_WallBaseUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 	LoadSettings();
@@ -359,7 +359,7 @@ bool application::StartProxy(std::string& error) {
 	app::proxy_config config;
 	config.Server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
 	if (!config.Server.IsValid()) {
-		error = "cannot resolve " + host + " (error " + std::to_string(resolveError) + ")";
+		error = nv::string::Format<"cannot resolve %^ (error %^)">(host, resolveError);
 		return false;
 	}
 	config.Listen = {};

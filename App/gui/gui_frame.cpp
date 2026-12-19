@@ -159,7 +159,7 @@ void application::TopBar(rect area) {
 	}
 	else {
 		const size_t clients = m_Mode == app_mode::SERVER ? m_Peers.size() : m_ProxyClients;
-		status = "running, " + std::to_string(clients) + (clients == 1 ? " client" : " clients");
+		status = nv::string::Format<"running, %^ %^">(clients, clients == 1 ? "client" : "clients");
 		statusColor = colors.Good;
 	}
 	if (!status.empty()) status[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(status[0])));
