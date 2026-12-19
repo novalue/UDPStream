@@ -1,6 +1,9 @@
 .git/
 .vs/
-x64/
+
+# CMake
+out/
+build/
 
 # Compiled Object files
 *.slo

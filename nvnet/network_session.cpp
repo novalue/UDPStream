@@ -112,6 +112,8 @@ void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::ses
 	for (detail::fifo<queued_message>& queue : m_Queues) queue.Clear();
 	m_QueuedCount = 0;
 	m_Stats.QueuedBytes = 0;
+	m_Clock.Reset();
+	m_Stats.PeerClock = {};
 	Restart(nowUs);
 }
 
@@ -179,7 +181,9 @@ uint64_t session_link::SendPending(uint64_t nowUs, packet_flags flags, datagram_
 	++m_Stats.DatagramsSent;
 	m_Stats.BytesSent += size;
 	if (m_Transport == transport_type::UDP) {
-		m_History.Add(header.PacketNumber, nowUs, static_cast<uint32_t>(size));
+		const uint32_t sentSize = static_cast<uint32_t>(size);
+		const uint16_t cluster = m_Config.IsPaced ? m_Congestion.OnPacketSent(nowUs, sentSize, m_QueuedCount != 0) : 0;
+		m_History.Add(header.PacketNumber, nowUs, sentSize, cluster);
 		if (m_Config.IsPaced) m_PacerCredit -= static_cast<int64_t>(size) * CreditPerByte;
 	}
 	m_Host.SendDatagram(*this, { m_Pending.data(), size }, route, contents);
@@ -356,7 +360,7 @@ void session_link::RefillPacer(uint64_t nowUs) noexcept {
 	m_PacerUpdatedUs = nowUs;
 	const int64_t depth = PacerDepth();
 	if (m_PacerCredit >= depth) return;
-	m_PacerCredit = (std::min)(m_PacerCredit + static_cast<int64_t>(m_Congestion.TargetRate() * elapsedUs), depth);
+	m_PacerCredit = (std::min)(m_PacerCredit + static_cast<int64_t>(m_Congestion.PacingRate() * elapsedUs), depth);
 }
 
 bool session_link::Enqueue(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data, uint32_t next,
@@ -520,16 +524,17 @@ void session_link::OnPacketReport(uint64_t packetNumber, bool isReceived, uint64
 	if (sent == nullptr || sent->State == packet_state::RECEIVED) return;
 	if (isReceived) {
 		if (sent->State == packet_state::LOST) {
-			m_Congestion.OnLossUndone();
+			m_Congestion.OnLossUndone(sent->Cluster);
 			--m_Stats.PacketsLost;
 		}
 		sent->State = packet_state::RECEIVED;
-		m_Congestion.OnPacketReceived(sent->SentUs, arrivalUs, sent->Size);
+		m_Congestion.OnPacketReceived(sent->SentUs, arrivalUs, sent->Size, sent->Cluster);
+		m_Clock.AddOutbound(sent->SentUs, arrivalUs);
 		++m_Stats.PacketsAcked;
 	}
 	else if (sent->State == packet_state::PENDING) {
 		sent->State = packet_state::LOST;
-		m_Congestion.OnPacketLost();
+		m_Congestion.OnPacketLost(sent->Cluster);
 		++m_Stats.PacketsLost;
 	}
 }
@@ -616,6 +621,9 @@ bool session_link::IsKnownSignature(uint32_t signature, uint64_t nowUs) const no
 void session_link::ResetPath(uint64_t rttSampleUs, uint64_t nowUs) noexcept {
 	m_HasRttSample = false;
 	AddRttSample(rttSampleUs);
+	// The delays of the old path tell nothing of the new one's.
+	m_Clock.Reset();
+	m_Stats.PeerClock = {};
 	// What the old path lost is resent now, at the pace of the new one.
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
@@ -804,6 +812,8 @@ receive_status session_link::Receive(const packet_header& header, message& datag
 	}
 	MarkPacket(header.PacketNumber);
 	if (m_Transport == transport_type::UDP) m_Feedback.Record(header.PacketNumber, nowUs);
+	m_Clock.AddInbound(header.Timestamp, nowUs);
+	m_Stats.PeerClock = m_Clock.Estimate();
 
 	// Server: the client switched to the proposed Signature.
 	if (m_ProposedSignature != 0 && header.Signature == m_ProposedSignature) {
@@ -904,6 +914,11 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 			const uint64_t echoTimestamp = heartbeat.EchoTimestamp;
 			const uint64_t echoHoldUs = heartbeat.EchoHoldUs;
 			if (echoTimestamp != 0 && nowUs >= echoTimestamp + echoHoldUs) AddRttSample(nowUs - echoTimestamp - echoHoldUs);
+			// Our packet arrived when the peer started holding it: the only outbound sample over TCP.
+			if (echoTimestamp != 0 && header.Timestamp >= echoHoldUs) {
+				m_Clock.AddOutbound(echoTimestamp, header.Timestamp - echoHoldUs);
+				m_Stats.PeerClock = m_Clock.Estimate();
+			}
 
 			const uint32_t nextSignature = heartbeat.NextSignature;
 			if (m_Role == session_role::CLIENT && nextSignature != 0 && nextSignature != m_Signature && nextSignature != m_PreviousSignature) {
@@ -941,6 +956,7 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 			});
 			m_Congestion.Update(m_SmoothedRttUs, nowUs);
 			OnRateUpdated();
+			m_Stats.PeerClock = m_Clock.Estimate();
 			return isValid ? receive_status::ACCEPTED : receive_status::MALFORMED;
 		}
 		// Handled before opening: a sealed one is not what the server sends.
@@ -980,11 +996,12 @@ void session_link::MarkSeen(unreliable_channel& channel, uint32_t sequence) noex
 	}
 }
 
-bool session_link::WasSeen(const unreliable_channel& channel, uint32_t sequence) noexcept {
+bool session_link::WasSeen(const unreliable_channel& channel, uint32_t sequence, bool isWhole) noexcept {
 	if (channel.Highest == 0 || Distance(channel.Highest, sequence) > 0) return false;
 	const uint32_t behind = channel.Highest - sequence;
-	// Too old to tell: dropped as a replay.
-	if (behind >= ReplayWindow) return true;
+	// Too old to tell. Each fragment leaves once and the packet window drops copies, so a whole message is new: it is only
+	// late, as when two threads' batches leave in either order. A fragment may belong to a message completed or dropped.
+	if (behind >= ReplayWindow) return !isWhole;
 	return ((channel.Seen >> behind) & 1) != 0;
 }
 
@@ -1016,7 +1033,7 @@ receive_status session_link::ReceiveUnreliable(const packet_header& header, cons
 	unreliable_channel& channel = m_Unreliable[static_cast<size_t>(ChannelOf(value.Type))];
 	const uint32_t sequence = value.Sequence;
 	if (sequence == 0) return receive_status::MALFORMED;
-	if (WasSeen(channel, sequence)) {
+	if (WasSeen(channel, sequence, value.FragmentCount == 1)) {
 		++m_Stats.DuplicatesDropped;
 		return receive_status::IGNORED;
 	}

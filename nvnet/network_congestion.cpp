@@ -38,6 +38,21 @@ static constexpr double LowLoss = 0.02;
 static constexpr uint64_t LossDecreaseIntervalUs = 300'000;
 static constexpr uint64_t LossIncreaseIntervalUs = 1'000'000;
 
+// A probe: this many times the target, for this long and at least this many packets. A cluster received at under
+// ProbeDeliveredRatio of its send rate found the capacity: the target goes a little below what got through.
+static constexpr double ProbeGain = 3.0;
+static constexpr uint64_t ProbeDurationUs = 15'000;
+static constexpr uint32_t MinProbePackets = 5;
+// A cluster with fewer received than this, of its packets or bytes, is lossy.
+static constexpr double MinProbeReceived = 0.8;
+// A cluster sent below this share of its rate was app-limited: its timing is the application's, not the path's.
+static constexpr double MinProbeSendRatio = 0.8;
+static constexpr double AppLimitedHeadroom = 1.5;
+static constexpr double ProbeDeliveredRatio = 0.9;
+static constexpr double ProbeBackoff = 0.9;
+// Reports later than this after the cluster's last packet are not waited for: the probe is abandoned.
+static constexpr uint64_t ProbeReportWaitUs = 200'000;
+
 static double ToMs(int64_t microseconds) noexcept { return static_cast<double>(microseconds) / 1000.0; }
 static int64_t Difference(uint64_t from, uint64_t to) noexcept { return static_cast<int64_t>(to - from); }
 
@@ -206,15 +221,51 @@ uint64_t congestion_controller::Clamp(double rate) const noexcept {
 	return static_cast<uint64_t>(std::clamp(rate, static_cast<double>(m_MinRate), static_cast<double>(m_MaxRate)));
 }
 
-void congestion_controller::OnPacketReceived(uint64_t sentUs, uint64_t arrivalUs, uint32_t size) noexcept {
+void congestion_controller::OnPacketReceived(uint64_t sentUs, uint64_t arrivalUs, uint32_t size, uint16_t cluster) noexcept {
 	m_Delay.Add(sentUs, arrivalUs);
 	m_Throughput.Add(arrivalUs, size);
 	++m_IntervalReceived;
+	if (cluster == 0 || m_ProbeState == probe_state::IDLE || cluster != m_Probe.Id) return;
+	if (m_Probe.Received == 0 || Difference(arrivalUs, m_Probe.FirstArrivalUs) > 0) {
+		m_Probe.FirstArrivalUs = arrivalUs;
+		m_Probe.FirstArrivalSize = size;
+	}
+	if (m_Probe.Received == 0 || Difference(m_Probe.LastArrivalUs, arrivalUs) > 0) m_Probe.LastArrivalUs = arrivalUs;
+	++m_Probe.Received;
+	m_Probe.ReceivedBytes += size;
 }
 
-void congestion_controller::OnLossUndone() noexcept {
+void congestion_controller::OnPacketLost(uint16_t cluster) noexcept {
+	++m_IntervalLost;
+	if (cluster != 0 && m_ProbeState != probe_state::IDLE && cluster == m_Probe.Id) ++m_Probe.Lost;
+}
+
+void congestion_controller::OnLossUndone(uint16_t cluster) noexcept {
 	if (m_IntervalLost != 0) --m_IntervalLost;
 	++m_IntervalReceived;
+	if (cluster != 0 && m_ProbeState != probe_state::IDLE && cluster == m_Probe.Id && m_Probe.Lost != 0) --m_Probe.Lost;
+}
+
+uint16_t congestion_controller::OnPacketSent(uint64_t sentUs, uint32_t size, bool isBacklogged) noexcept {
+	if (m_ProbeState == probe_state::IDLE) {
+		// From the next packet: this one left at the target rate.
+		const uint64_t rate = Clamp(ProbeGain * static_cast<double>(m_TargetRate));
+		if (!m_IsStarting || !isBacklogged || rate <= m_TargetRate) return 0;
+		if (++m_LastProbeId == 0) ++m_LastProbeId;
+		m_Probe = {};
+		m_Probe.Id = m_LastProbeId;
+		m_Probe.Rate = rate;
+		m_ProbeState = probe_state::SENDING;
+		return 0;
+	}
+	if (m_ProbeState != probe_state::SENDING) return 0;
+	if (m_Probe.Sent == 0) m_Probe.FirstSentUs = sentUs;
+	++m_Probe.Sent;
+	m_Probe.SentBytes += size;
+	m_Probe.LastSentSize = size;
+	m_Probe.LastSentUs = sentUs;
+	if (m_Probe.Sent >= MinProbePackets && sentUs - m_Probe.FirstSentUs >= ProbeDurationUs) m_ProbeState = probe_state::WAITING;
+	return m_Probe.Id;
 }
 
 void congestion_controller::Update(uint64_t rttUs, uint64_t nowUs) noexcept {
@@ -225,9 +276,54 @@ void congestion_controller::Update(uint64_t rttUs, uint64_t nowUs) noexcept {
 		m_LastLossIncreaseUs = nowUs;
 	}
 	m_Throughput.SetRoundTrip(rttUs);
+	UpdateProbe(rttUs, nowUs);
 	UpdateDelayRate(m_Throughput.Rate(), rttUs, nowUs);
 	UpdateLossRate(rttUs, nowUs);
 	m_TargetRate = Clamp(static_cast<double>((std::min)(m_DelayRate, m_LossRate)));
+}
+
+void congestion_controller::UpdateProbe(uint64_t rttUs, uint64_t nowUs) noexcept {
+	if (m_ProbeState == probe_state::SENDING) {
+		// The queue ran dry, or the pacer stalled: the cluster ends with what was sent.
+		if (m_Probe.Sent == 0 || nowUs - m_Probe.FirstSentUs < 2 * ProbeDurationUs) return;
+		m_ProbeState = probe_state::WAITING;
+	}
+	if (m_ProbeState != probe_state::WAITING) return;
+	if (m_Probe.Received + m_Probe.Lost < m_Probe.Sent) {
+		if (nowUs - m_Probe.LastSentUs > 2 * rttUs + ProbeReportWaitUs) m_ProbeState = probe_state::IDLE;
+		return;
+	}
+	m_ProbeState = probe_state::IDLE;
+	if (m_Probe.Received < MinProbePackets || !m_IsStarting) return;
+	const uint64_t sendSpanUs = m_Probe.LastSentUs - m_Probe.FirstSentUs;
+	const int64_t arrivalSpanUs = Difference(m_Probe.FirstArrivalUs, m_Probe.LastArrivalUs);
+	if (sendSpanUs == 0 || arrivalSpanUs <= 0) return;
+	// Each span is the time between the first packet and the last: it sends all but the last, receives all but the first.
+	const double sendRate = static_cast<double>(m_Probe.SentBytes - m_Probe.LastSentSize) * 1e6 / static_cast<double>(sendSpanUs);
+	const double receiveRate = static_cast<double>(m_Probe.ReceivedBytes - m_Probe.FirstArrivalSize) * 1e6
+		/ static_cast<double>(arrivalSpanUs);
+	// Many lost: a full queue, or a lossy link, where what got through is not the capacity. It may only lower the rate.
+	const bool isLossy = m_Probe.Received < MinProbeReceived * m_Probe.Sent
+		|| static_cast<double>(m_Probe.ReceivedBytes) < MinProbeReceived * static_cast<double>(m_Probe.SentBytes);
+	const double rate = static_cast<double>(m_DelayRate);
+	const bool isAppLimited = sendRate < MinProbeSendRatio * static_cast<double>(m_Probe.Rate);
+	// Only a cluster sent at its rate, above the target, tells of a capacity below it; one the application kept slower, of nothing.
+	if (!isAppLimited && sendRate > rate && receiveRate < ProbeDeliveredRatio * sendRate) {
+		const double found = ProbeBackoff * receiveRate;
+		if (!isLossy || found < rate) {
+			m_DelayRate = Clamp(found);
+			m_Capacity.OnOveruse(ToKbps(static_cast<uint64_t>(receiveRate)));
+		}
+		m_State = rate_state::HOLD;
+		m_IsStarting = false;
+	}
+	else if (!isLossy) {
+		// Sent slower than probed, the application had no more: the rate keeps ahead of it, as the throughput's limit does.
+		const double delivered = (std::min)(sendRate, receiveRate);
+		const double raised = (std::min)(static_cast<double>(m_Probe.Rate), AppLimitedHeadroom * delivered);
+		if (raised > rate) m_DelayRate = Clamp(raised);
+	}
+	m_LastChangeUs = nowUs;
 }
 
 void congestion_controller::UpdateDelayRate(uint64_t ackedRate, uint64_t rttUs, uint64_t nowUs) noexcept {
@@ -265,6 +361,11 @@ void congestion_controller::UpdateDelayRate(uint64_t ackedRate, uint64_t rttUs, 
 		m_LastChangeUs = nowUs;
 	}
 	if (m_State != rate_state::INCREASE) return;
+	// The probe's result moves the rate sooner, from what the path delivered.
+	if (m_IsStarting && IsProbing()) {
+		m_LastChangeUs = nowUs;
+		return;
+	}
 
 	if (ToKbps(ackedRate) > m_Capacity.UpperBound()) m_Capacity.Reset();
 	const double limit = ackedRate != 0 ? 1.5 * static_cast<double>(ackedRate) + IncreaseHeadroom : HUGE_VAL;
@@ -433,7 +534,7 @@ bool packet_history::IsPending(uint64_t packetNumber) noexcept {
 	return value.Number == packetNumber && value.State == packet_state::PENDING;
 }
 
-void packet_history::Add(uint64_t packetNumber, uint64_t sentUs, uint32_t size) {
+void packet_history::Add(uint64_t packetNumber, uint64_t sentUs, uint32_t size, uint16_t cluster) {
 	if (m_Entries.empty()) m_Entries.resize(256);
 	if (m_Next == 0 || packetNumber != m_Next) m_Oldest = packetNumber;
 	while (m_Oldest < packetNumber && !IsPending(m_Oldest)) ++m_Oldest;
@@ -447,7 +548,7 @@ void packet_history::Add(uint64_t packetNumber, uint64_t sentUs, uint32_t size) 
 			m_Oldest = packetNumber - m_Entries.size() + 1;
 		}
 	}
-	At(packetNumber) = { packetNumber, sentUs, size, packet_state::PENDING };
+	At(packetNumber) = { packetNumber, sentUs, size, cluster, packet_state::PENDING };
 	m_Next = packetNumber + 1;
 }
 

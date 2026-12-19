@@ -14,13 +14,12 @@
 
 #include "Main.h"
 #include "NetWork.h"
-#include "ClockDrift.h"
 
 _Use_decl_annotations_
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
 	CustomWindow window(hInstance, lpCmdLine);
 
-	nv::file_log_sink logFile("UDPStream.log");
+	nv::file_log_sink logFile("nvnet.log");
 	Network network;
 	network.SetLogSink(&logFile);
 	do {
@@ -39,7 +38,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 	return 0;
 }
 
-CustomWindow::CustomWindow(HINSTANCE hInst, LPSTR cmdLine) : m_WindowHandle(nullptr), m_IsRunning(true), m_WindowClass("WndViewPort"), m_WindowTitle("UdpStream Server") {
+CustomWindow::CustomWindow(HINSTANCE hInst, LPSTR cmdLine) : m_WindowHandle(nullptr), m_IsRunning(true), m_WindowClass("WndViewPort"), m_WindowTitle("nvnet Server") {
 	WNDCLASSEX wc = {};
 
 	wc.cbClsExtra = NULL;

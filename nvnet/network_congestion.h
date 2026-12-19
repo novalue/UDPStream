@@ -9,7 +9,10 @@
 // - throughput_estimator: the bytes the peer received per second, over windows of its arrival times.
 // - congestion_controller: AIMD on the delay verdicts (down to 0.85 x the throughput on overuse, up by 8 %/s, or
 //   additively near the capacity found by the last overuses; doubling per round trip of the reports until the first
-//   decrease), capped by a loss-based rate (down when over 10 % is lost, up 8 % per second under 2 %).
+//   decrease), capped by a loss-based rate (down when over 10 % is lost, up 8 % per second under 2 %). Until the first
+//   decrease, probe clusters find the capacity sooner: ~15 ms of the queued data paced at 3 x the target; the target
+//   jumps to the rate the peer received them at, and the next probe goes higher, until the path delivers less than sent.
+//   A cluster the application could not fill only raises the target; a lossy one only lowers it.
 // - arrival_recorder: the receiver's side, which writes the reports.
 //
 // Everything here is plain logic with time passed in, for tests with a simulated clock.
@@ -108,15 +111,21 @@ class congestion_controller {
 public:
 	congestion_controller(uint64_t initialRate, uint64_t minRate, uint64_t maxRate) noexcept;
 
-	// What one report told, packet by packet in send order.
-	void OnPacketReceived(uint64_t sentUs, uint64_t arrivalUs, uint32_t size) noexcept;
-	void OnPacketLost() noexcept { ++m_IntervalLost; }
+	// Each packet sent, isBacklogged when more waits for the pacer (a probe starts only then): returns the probe cluster
+	// it belongs to, 0 for none.
+	uint16_t OnPacketSent(uint64_t sentUs, uint32_t size, bool isBacklogged) noexcept;
+	// What one report told, packet by packet in send order, with the cluster OnPacketSent returned.
+	void OnPacketReceived(uint64_t sentUs, uint64_t arrivalUs, uint32_t size, uint16_t cluster = 0) noexcept;
+	void OnPacketLost(uint16_t cluster = 0) noexcept;
 	// A packet reported missing arrived after all: reordered, not lost.
-	void OnLossUndone() noexcept;
+	void OnLossUndone(uint16_t cluster = 0) noexcept;
 	// After the packets of a report: moves the target rate.
 	void Update(uint64_t rttUs, uint64_t nowUs) noexcept;
 
 	uint64_t TargetRate() const noexcept { return m_TargetRate; }
+	// The rate to pace at: the probe's while a cluster is sent, else the target.
+	uint64_t PacingRate() const noexcept { return m_ProbeState == probe_state::SENDING ? m_Probe.Rate : m_TargetRate; }
+	bool IsProbing() const noexcept { return m_ProbeState != probe_state::IDLE; }
 	uint64_t AckedRate() const noexcept { return m_Throughput.Rate(); }
 	// Of the last loss interval, in [0, 1].
 	double LossFraction() const noexcept { return m_LossFraction; }
@@ -124,6 +133,23 @@ public:
 
 private:
 	enum class rate_state : uint8_t { HOLD, INCREASE, DECREASE };
+	enum class probe_state : uint8_t { IDLE, SENDING, WAITING };
+
+	struct probe_cluster {
+		uint16_t Id = 0;
+		uint64_t Rate = 0;
+		uint32_t Sent = 0;
+		uint64_t SentBytes = 0;
+		uint32_t LastSentSize = 0;
+		uint64_t FirstSentUs = 0;
+		uint64_t LastSentUs = 0;
+		uint32_t Received = 0;
+		uint32_t Lost = 0;
+		uint64_t ReceivedBytes = 0;
+		uint32_t FirstArrivalSize = 0;
+		uint64_t FirstArrivalUs = 0;
+		uint64_t LastArrivalUs = 0;
+	};
 
 	// The throughput at which the last overuses happened (WebRTC's LinkCapacityEstimator), in kbit/s.
 	struct link_capacity {
@@ -139,6 +165,7 @@ private:
 
 	void UpdateDelayRate(uint64_t ackedRate, uint64_t rttUs, uint64_t nowUs) noexcept;
 	void UpdateLossRate(uint64_t rttUs, uint64_t nowUs) noexcept;
+	void UpdateProbe(uint64_t rttUs, uint64_t nowUs) noexcept;
 	uint64_t Clamp(double rate) const noexcept;
 
 	uint64_t m_MinRate;
@@ -156,6 +183,11 @@ private:
 	bool m_HasUpdated = false;
 	uint64_t m_LastChangeUs = 0;
 	uint64_t m_LastDecreaseUs = 0;
+
+	// One cluster at a time: the next starts after the result of the last.
+	probe_cluster m_Probe;
+	probe_state m_ProbeState = probe_state::IDLE;
+	uint16_t m_LastProbeId = 0;
 
 	uint32_t m_IntervalReceived = 0;
 	uint32_t m_IntervalLost = 0;
@@ -220,10 +252,11 @@ public:
 		uint64_t Number = 0;
 		uint64_t SentUs = 0;
 		uint32_t Size = 0;
+		uint16_t Cluster = 0;
 		packet_state State = packet_state::PENDING;
 	};
 
-	void Add(uint64_t packetNumber, uint64_t sentUs, uint32_t size);
+	void Add(uint64_t packetNumber, uint64_t sentUs, uint32_t size, uint16_t cluster = 0);
 	// Null when never sent or forgotten.
 	entry* Find(uint64_t packetNumber) noexcept;
 	// Stops waiting for the reports of the packets sent before this time.

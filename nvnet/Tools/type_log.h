@@ -6,7 +6,7 @@
 // its messages end up in a file, a window or nowhere. The logger also counts warnings and issues and keeps the last
 // issue, so the component and its users can find out why something failed without reading the log.
 //
-//   nv::file_log_sink   file("UDPStream.log");
+//   nv::file_log_sink   file("nvnet.log");
 //   nv::memory_log_sink recent(256);                          // the last 256 entries, e.g. for a window
 //   nv::fanout_log_sink everywhere = { &file, &recent };
 //   Network network;

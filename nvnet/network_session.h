@@ -26,6 +26,9 @@
 // start; RAW is refused when the queue is full. Frames of the link itself (heartbeats, acknowledgements, reports,
 // handshake answers, DISCONNECT, PROBE, echo) never wait.
 //
+// Peer clock: the Timestamps of the packets received, the arrival times the peer reports (FEEDBACK) and the heartbeat
+// echo tell how the peer's clock relates to ours and the delay of each direction (network_clock.h): Stats().PeerClock.
+//
 // net::server_session: a session on the server, a session_link plus its lifecycle (authentication, connection,
 // address migration, close) on a core::fsm_instance. All the sessions of a server share one definition, made by
 // server_session::MakeDefinition.
@@ -38,6 +41,7 @@
 #include <span>
 #include <vector>
 
+#include "network_clock.h"
 #include "network_congestion.h"
 #include "network_crypto.h"
 #include "network_endpoint.h"
@@ -57,7 +61,8 @@ inline constexpr uint32_t MaxReliableFragments = 64;
 inline constexpr uint32_t MaxReliableMessageLimit = MaxReliableFragments * MaxFragmentPayload;
 // FragmentCount is 16 bits.
 inline constexpr uint32_t MaxMessageLimit = 0xFFFF * MaxFragmentPayload;
-// Recent unreliable messages remembered per channel, to drop duplicates and replays.
+// Recent unreliable messages remembered per channel, to drop the late fragments of messages completed or dropped. Older
+// whole messages are taken: the packet window already drops copies.
 inline constexpr uint32_t ReplayWindow = 64;
 // Packet numbers remembered per session: a packet arriving after this many newer ones is dropped as too old. Wide enough
 // for the reordering of a fast stream (10'000 packets/s reordered over 100 ms).
@@ -192,6 +197,8 @@ struct link_stats {
 	uint64_t AckedRate = 0;
 	// Now: bytes of AUDIO, VIDEO and RAW waiting to be sent.
 	uint64_t QueuedBytes = 0;
+	// Now: the peer's clock against ours, and the one-way delays. Started again when the peer moves to a new address.
+	clock_estimate PeerClock;
 };
 
 class session_link;
@@ -512,7 +519,7 @@ private:
 	void DeliverReliableInOrder();
 	void UpdateAckBits() noexcept;
 	static void MarkSeen(unreliable_channel& channel, uint32_t sequence) noexcept;
-	static bool WasSeen(const unreliable_channel& channel, uint32_t sequence) noexcept;
+	static bool WasSeen(const unreliable_channel& channel, uint32_t sequence, bool isWhole) noexcept;
 	static receive_status StatusOf(fragment_assembly::result result) noexcept;
 
 	const session_role m_Role;
@@ -587,6 +594,8 @@ private:
 	uint64_t m_PacerUpdatedUs = 0;
 	std::array<detail::fifo<queued_message>, QUEUE_COUNT> m_Queues;
 	uint32_t m_QueuedCount = 0;
+
+	clock_estimator m_Clock;
 };
 
 // ====================================================================================================================

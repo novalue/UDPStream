@@ -167,9 +167,9 @@ session_keys DeriveSessionKeys(const secret_key& shared, const public_key& clien
 	std::memcpy(context.data(), clientPublic.data(), KeySize);
 	std::memcpy(context.data() + KeySize, serverPublic.data(), KeySize);
 	session_keys keys;
-	keys.Auth = DeriveKey(shared, "UDPStream v1 auth", context);
-	keys.ClientToServer = DeriveKey(shared, "UDPStream v1 client to server", context);
-	keys.ServerToClient = DeriveKey(shared, "UDPStream v1 server to client", context);
+	keys.Auth = DeriveKey(shared, "nvnet v1 auth", context);
+	keys.ClientToServer = DeriveKey(shared, "nvnet v1 client to server", context);
+	keys.ServerToClient = DeriveKey(shared, "nvnet v1 server to client", context);
 	return keys;
 }
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// UDPStream wire protocol. One UDP datagram = packet_header (40 bytes) + payload, at most MaxDatagramSize bytes, so
+// nvnet wire protocol. One UDP datagram = packet_header (40 bytes) + payload, at most MaxDatagramSize bytes, so
 // datagrams are never split by IP. The payload is a series of frames, each a message or a fragment of one: messages sent
 // together share a datagram while they fit. A larger message is cut into fragments of MaxFragmentPayload bytes, each
 // filling a datagram but the last, and reassembled. Over TCP the same packets follow each other on the connection, each
@@ -315,13 +315,14 @@ static_assert(sizeof(challenge_payload) == 117 && sizeof(auth_payload) == 57);
 // Largest credentials an AUTH carries.
 inline constexpr uint32_t MaxCredentialsSize = MaxPayloadSize - FrameHeaderSize - sizeof(auth_payload) - PacketTagSize;
 
-// What the server identity signs in a CHALLENGE: a fixed prefix, so the signature means nothing elsewhere, and the key.
-using period_key_message = std::array<uint8_t, 24 + PublicKeySize>;
+// What the server identity signs in a CHALLENGE: a fixed prefix (with its terminating zero), so the signature means
+// nothing elsewhere, and the key.
+inline constexpr char PeriodKeyPrefix[] = "nvnet v1 period key";
+using period_key_message = std::array<uint8_t, sizeof(PeriodKeyPrefix) + PublicKeySize>;
 inline period_key_message PeriodKeyMessage(const uint8_t (&serverKey)[PublicKeySize]) noexcept {
-	static constexpr char Prefix[25] = "UDPStream v1 period key\0";
 	period_key_message message{};
-	std::memcpy(message.data(), Prefix, 24);
-	std::memcpy(message.data() + 24, serverKey, PublicKeySize);
+	std::memcpy(message.data(), PeriodKeyPrefix, sizeof(PeriodKeyPrefix));
+	std::memcpy(message.data() + sizeof(PeriodKeyPrefix), serverKey, PublicKeySize);
 	return message;
 }
 
