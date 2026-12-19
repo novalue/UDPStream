@@ -5,8 +5,10 @@
 //
 // Threads:
 //   - the I/O thread (its own when IoThread, or the application's calling RunIo) receives every packet, answers HELLO
-//     with a CHALLENGE, checks the cookie of AUTH, feeds the packets of the sessions and ticks them;
-//   - the workers (see worker_config) compute the handshake keys and call the handler. The calls for one client are
+//     with a CHALLENGE, checks the cookie of AUTH, hands the packets of each session to the workers and ticks the
+//     sessions;
+//   - the workers (see worker_config) open (decrypt) the session packets, one session's in order and apart from its
+//     handler calls, compute the handshake keys and call the handler. The calls for one client are
 //     made one at a time and in order: OnAuthenticate, then OnConnected once accepted, OnMessage for each message, and
 //     OnDisconnected last. Calls for different clients run in parallel.
 // Accept, Reject, Disconnect and Send may be called from any thread, the handler's calls included.
@@ -78,19 +80,22 @@ struct server_config {
 	uint32_t TickIntervalMs = 5;
 	// The X25519 key and the cookie key change every period; a CHALLENGE of the previous period is still answered.
 	uint32_t KeyPeriodMs = 30000;
-	// An AUTH must come back within this time of its CHALLENGE.
+	// An AUTH must come back within this time of its CHALLENGE, which tells the client: it asks for a new one after.
 	uint32_t CookieLifetimeMs = 2000;
 	// A TCP connection that has not authenticated within this time is closed.
 	uint32_t TcpHandshakeTimeoutMs = 5000;
 	// Bytes of message buffers, received datagrams included.
 	size_t PoolMemoryLimit = size_t(256) << 20;
+	// UDP datagrams of one session waiting for a worker to open them; more are dropped, as by a full socket buffer, and
+	// counted in Stats().DatagramsDropped. TCP packets wait without a limit but the pool's.
+	uint32_t ReceiveQueueSize = 2048;
 
 	static constexpr uint32_t MaxSessionsLimit = 1u << 24;
 
 	bool IsValid() const noexcept {
 		return Session.IsValid() && Io.IsValid() && Workers.IsValid() && (UdpAddress.IsValid() || TcpAddress.IsValid())
 			&& MaxSessions > 0 && MaxSessions <= MaxSessionsLimit && TickIntervalMs > 0 && CookieLifetimeMs > 0
-			&& KeyPeriodMs > CookieLifetimeMs && TcpHandshakeTimeoutMs > 0 && PoolMemoryLimit >= MaxDatagramSize;
+			&& KeyPeriodMs > CookieLifetimeMs && TcpHandshakeTimeoutMs > 0 && PoolMemoryLimit >= MaxDatagramSize && ReceiveQueueSize > 0;
 	}
 };
 
@@ -102,6 +107,8 @@ struct server_stats {
 	uint64_t MessagesDropped = 0;
 	// AUTHs with a valid cookie whose key or credentials did not open: no handler call was made.
 	uint64_t HandshakesFailed = 0;
+	// UDP datagrams dropped because ReceiveQueueSize of their session were waiting: the workers fall behind.
+	uint64_t DatagramsDropped = 0;
 };
 
 namespace detail {
@@ -132,9 +139,13 @@ public:
 	bool Reject(uint32_t clientId, close_reason reason = close_reason::AUTH_REJECTED);
 	// Closes the session, telling the client why. False when the client is unknown or closed already.
 	bool Disconnect(uint32_t clientId, close_reason reason = close_reason::KICKED);
-	// AUDIO, VIDEO or RAW sent now and unreliably; COMMAND reliable and in order. False when the client is unknown or not
+	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order. False when the client is unknown or not
 	// connected, for another type, or as session_link::Send and SendReliable refuse it.
-	bool Send(uint32_t clientId, data_type type, std::span<const uint8_t> data);
+	// Not flushed (isFlushed false), the message waits to share a datagram with the next ones, until Flush, a datagram
+	// full, or the next Tick. From a handler call for this client it always waits, and is sent when the call returns.
+	bool Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed = true);
+	// Sends the messages waiting for the client. False when the client is unknown or closed.
+	bool Flush(uint32_t clientId);
 
 	// Manual I/O (IoThread false): receives and handles packets for up to maxWaitMs, and ticks the sessions when due.
 	// Call it often (at most TickIntervalMs apart) from one thread. Returns the number of socket events, 0 when the server

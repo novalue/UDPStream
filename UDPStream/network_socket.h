@@ -12,9 +12,9 @@
 // bytes, and is never larger than MaxDatagramSize. A connection sending anything else (wrong magic, packet too large) is
 // closed. Send is callable from any thread: the packet is copied into the connection's send queue and written as soon as
 // the socket takes it. When more than SendQueueSoftLimit bytes wait (not counting a write already handed to the system),
-// the oldest AUDIO and VIDEO messages not started yet are dropped, all their fragments together (the receiver's packet
-// numbers only have to grow, so a gap is fine); COMMAND, CONTROL and AUTH packets are never dropped, and a queue passing
-// SendQueueHardLimit closes the connection.
+// the oldest packets holding only AUDIO and VIDEO, as their packet_contents tells, are dropped if not started yet, with
+// the other packets of their first message (the receiver's packet numbers only have to grow, so a gap is fine); other
+// packets are never dropped, and a queue passing SendQueueHardLimit closes the connection.
 //
 // Lifetimes: sockets and listeners live as long as the loop. A connection is shared: the handler and the loop hold it,
 // and after OnDisconnected the loop releases its reference; Send and Close on a closed connection do nothing.
@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 
 #include "network_endpoint.h"
 #include "network_message.h"
@@ -85,9 +86,13 @@ struct connection_stats {
 
 class tcp_connection {
 public:
-	// Queues one packet (header + payload). False when the connection is closed or the packet is not a valid one; true
+	// Queues one packet (header + payload) and starts writing it; isFlushed false leaves it for the next Send or Flush, so
+	// packets sent together leave in one write. contents: what the sealed packet holds, which only its sender knows, so a
+	// queue falling behind can drop it as stale. False when the connection is closed or the packet is not a valid one; true
 	// also when the packet was dropped as stale.
-	bool Send(std::span<const uint8_t> packet) noexcept;
+	bool Send(std::span<const uint8_t> packet, packet_contents contents = {}, bool isFlushed = true) noexcept;
+	// Starts writing what Send left queued.
+	void Flush() noexcept;
 	// flush: what is queued is sent first, then the connection closes once the peer closes too, or after LingerMs.
 	// Otherwise it is reset now. OnDisconnected(CLOSED_LOCALLY) follows on the loop thread, unless it was already closed.
 	void Close(bool flush) noexcept;
@@ -155,5 +160,10 @@ public:
 private:
 	std::unique_ptr<detail::io_loop_state> m_State;
 };
+
+// The first address of host, a name or a numeric address, within family (NONE: any), with port. Blocks while the system
+// asks DNS. Invalid on failure, with the system's error code in error (0 when the name has no address of that family);
+// an empty host fails.
+endpoint Resolve(const std::string& host, uint16_t port, ip_family family, int& error);
 
 } // namespace net

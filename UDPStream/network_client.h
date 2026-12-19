@@ -67,7 +67,8 @@ struct client_config {
 	bool IoThread = true;
 	// How often the session is ticked: resends, heartbeats, timeouts.
 	uint32_t TickIntervalMs = 5;
-	// Over UDP, HELLO and AUTH are resent after this delay, doubling up to a second, until answered.
+	// Over UDP, HELLO and AUTH are resent after this delay, doubling up to a second, until answered. An AUTH unanswered
+	// for the server's cookie lifetime goes back to HELLO, within the same HandshakeTimeoutMs.
 	uint32_t HandshakeResendMs = 250;
 	// How long a lost session is tried again; 0 reports the loss as final.
 	uint32_t ReconnectTimeoutMs = 30000;
@@ -125,9 +126,13 @@ public:
 	// Tells the server the client leaves, and ends any handshake or reconnection: OnDisconnected(LEAVING, false) follows.
 	// Nothing when DISCONNECTED.
 	void Disconnect();
-	// AUDIO, VIDEO or RAW sent now and unreliably; COMMAND reliable and in order. False when not connected, for another
-	// type, or as session_link::Send and SendReliable refuse it.
-	bool Send(data_type type, std::span<const uint8_t> data);
+	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order. False when not connected, for another type, or
+	// as session_link::Send and SendReliable refuse it.
+	// Not flushed (isFlushed false), the message waits to share a datagram with the next ones, until Flush, a datagram
+	// full, or the next tick. From a handler call it always waits, and is sent when Poll returns.
+	bool Send(data_type type, std::span<const uint8_t> data, bool isFlushed = true);
+	// Sends the messages waiting. False when not connected.
+	bool Flush();
 
 	// Makes the handler calls waiting, up to maxCalls, on the calling thread; waits up to maxWaitMs for the first one.
 	// Returns the number of calls made. From one thread at a time.

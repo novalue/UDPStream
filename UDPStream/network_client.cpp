@@ -61,7 +61,6 @@ static endpoint AnyAddress(ip_family family) noexcept {
 
 static packet_header AuthHeader(uint64_t nowUs) noexcept {
 	packet_header header;
-	header.DataType = data_type::AUTH;
 	header.Timestamp = nowUs;
 	return header;
 }
@@ -98,6 +97,9 @@ struct client_core final : io_handler, link_host {
 	// No answer by then fails the attempt; after PENDING, AuthDeadlineUs replaces it.
 	uint64_t AnswerDeadlineUs = 0;
 	uint64_t AuthDeadlineUs = 0;
+	// The first CHALLENGE of an attempt sets AnswerDeadlineUs; the ones asked for again when a cookie expires keep it.
+	bool HasChallenge = false;
+	uint64_t CookieExpiryUs = 0;
 	bool IsPending = false;
 	// From the sealed PENDING: the server holds a session for the client, which a DISCONNECT closes.
 	uint32_t PendingClientId = 0;
@@ -114,6 +116,8 @@ struct client_core final : io_handler, link_host {
 	// Also, briefly, the pending session being left.
 	std::optional<session_link> Link;
 	uint32_t Reconnects = 0;
+	// While Poll makes handler calls: the messages they send are packed, and sent when Poll returns.
+	bool IsCorked = false;
 
 	// I/O thread only.
 	uint64_t NextTickUs = 0;
@@ -136,7 +140,8 @@ struct client_core final : io_handler, link_host {
 
 	bool Connect(std::span<const uint8_t> credentials);
 	void Disconnect();
-	bool Send(data_type type, std::span<const uint8_t> data);
+	bool Send(data_type type, std::span<const uint8_t> data, bool isFlushed);
+	bool Flush();
 	uint32_t Poll(uint32_t maxCalls, uint32_t maxWaitMs);
 	uint32_t RunIo(uint32_t maxWaitMs);
 	client_stats Stats();
@@ -154,7 +159,7 @@ struct client_core final : io_handler, link_host {
 	}
 	void Push(client_event&& event);
 	void PushMessage(message& received);
-	void SendRaw(std::span<const uint8_t> datagram);
+	void SendRaw(std::span<const uint8_t> datagram, packet_contents contents = {});
 	void CloseTcp(bool flush);
 	void EndLink() noexcept;
 	void Leave(uint64_t nowUs);
@@ -162,8 +167,10 @@ struct client_core final : io_handler, link_host {
 	void Lose(close_reason reason, uint64_t nowUs);
 	void FailAttempt(close_reason reason, uint64_t nowUs);
 	void StartAttempt(uint64_t nowUs);
+	void SendHello(uint64_t nowUs);
 	void SendHandshake(uint64_t nowUs);
 	void Tick();
+	void FlushAck();
 	void Receive(message& datagram, tcp_connection* connection);
 	void ReceiveHandshake(const packet_header& header, std::span<const uint8_t> datagram, uint64_t nowUs);
 	void ReceiveChallenge(std::span<const uint8_t> payload, uint64_t nowUs);
@@ -173,7 +180,9 @@ struct client_core final : io_handler, link_host {
 
 	// --- link_host ---
 
-	void SendDatagram(session_link&, std::span<const uint8_t> datagram, datagram_route) override { SendRaw(datagram); }
+	void SendDatagram(session_link&, std::span<const uint8_t> datagram, datagram_route, packet_contents contents) override {
+		SendRaw(datagram, contents);
+	}
 	void DeliverMessage(session_link&, message& received) override { PushMessage(received); }
 	// Only the server hands out Signatures.
 	uint32_t NextSignature() override { return 0; }
@@ -213,11 +222,19 @@ void client_core::Disconnect() {
 	Leave(NowUs());
 }
 
-bool client_core::Send(data_type type, std::span<const uint8_t> data) {
+bool client_core::Send(data_type type, std::span<const uint8_t> data, bool isFlushed) {
 	std::scoped_lock lock(Lock);
 	if (!Link) return false;
 	const uint64_t nowUs = NowUs();
-	return IsReliable(type) ? Link->SendReliable(data, nowUs) : Link->Send(type, data, nowUs);
+	isFlushed = isFlushed && !IsCorked;
+	return IsReliable(type) ? Link->SendReliable(data, nowUs, isFlushed) : Link->Send(type, data, nowUs, isFlushed);
+}
+
+bool client_core::Flush() {
+	std::scoped_lock lock(Lock);
+	if (!Link) return false;
+	Link->Flush(NowUs());
+	return true;
 }
 
 uint32_t client_core::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {
@@ -234,12 +251,21 @@ uint32_t client_core::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {
 			event = std::move(Events.front());
 			Events.pop_front();
 		}
+		if (calls == 0) {
+			std::scoped_lock lock(Lock);
+			IsCorked = true;
+		}
 		switch (event.Type) {
 			case client_event_type::CONNECTED: Handler.OnConnected(Owner, event.ClientId); break;
 			case client_event_type::MESSAGE: Handler.OnMessage(Owner, event.Data); break;
 			case client_event_type::DISCONNECTED: Handler.OnDisconnected(Owner, event.Reason, event.IsReconnecting); break;
 		}
 		++calls;
+	}
+	if (calls != 0) {
+		std::scoped_lock lock(Lock);
+		IsCorked = false;
+		if (Link) Link->Flush(NowUs());
 	}
 	return calls;
 }
@@ -251,6 +277,7 @@ uint32_t client_core::RunIo(uint32_t maxWaitMs) {
 		waitMs = static_cast<uint32_t>((std::min)(uint64_t(maxWaitMs), (NextTickUs - nowUs + 999) / 1000));
 	}
 	const uint32_t events = Loop.RunOnce(waitMs);
+	if (events > 0) FlushAck();
 	nowUs = NowUs();
 	const bool isRequested = IsWorkRequested.exchange(false, std::memory_order_acq_rel);
 	if (isRequested || nowUs >= NextTickUs) {
@@ -318,12 +345,12 @@ void client_core::PushMessage(message& received) {
 	EventReady.notify_one();
 }
 
-void client_core::SendRaw(std::span<const uint8_t> datagram) {
+void client_core::SendRaw(std::span<const uint8_t> datagram, packet_contents contents) {
 	if (Config.Transport == transport_type::UDP) {
 		if (Udp) Udp->SendTo(Config.ServerAddress, datagram);
 	}
 	else if (Tcp) {
-		Tcp->Send(datagram);
+		Tcp->Send(datagram, contents);
 	}
 }
 
@@ -424,9 +451,16 @@ void client_core::StartAttempt(uint64_t nowUs) {
 	IsPending = false;
 	PendingClientId = 0;
 	PendingSignature = 0;
+	HasChallenge = false;
 	AnswerDeadlineUs = nowUs + MsToUs(Config.Session.HandshakeTimeoutMs);
+	SendHello(nowUs);
+}
+
+void client_core::SendHello(uint64_t nowUs) {
+	Phase = handshake_phase::HELLO;
+	Keys = {};
 	const hello_payload hello;
-	HandshakeSize = WriteDatagram(HandshakeDatagram, AuthHeader(nowUs), BytesOf(hello));
+	HandshakeSize = WriteUnsealed(HandshakeDatagram, AuthHeader(nowUs), data_type::AUTH, BytesOf(hello));
 	ResendDelayUs = MsToUs(Config.HandshakeResendMs);
 	SendHandshake(nowUs);
 }
@@ -435,6 +469,11 @@ void client_core::SendHandshake(uint64_t nowUs) {
 	SendRaw({ HandshakeDatagram.data(), HandshakeSize });
 	NextResendUs = nowUs + ResendDelayUs;
 	ResendDelayUs = (std::min)(ResendDelayUs * 2, MaxHandshakeResendUs);
+}
+
+void client_core::FlushAck() {
+	std::scoped_lock lock(Lock);
+	if (Link) Link->FlushAck(NowUs());
 }
 
 void client_core::Tick() {
@@ -449,6 +488,12 @@ void client_core::Tick() {
 		case handshake_phase::AUTH:
 			if (nowUs >= (IsPending ? AuthDeadlineUs : AnswerDeadlineUs)) {
 				FailAttempt(IsPending ? close_reason::AUTH_TIMEOUT : close_reason::UNREACHABLE, nowUs);
+			}
+			// No answer while the cookie lasted: it never arrived, or the client's address changed since the CHALLENGE (a
+			// NAT rebinding). The server drops it now, so a new CHALLENGE brings one for the current address.
+			else if (Phase == handshake_phase::AUTH && !IsPending && Config.Transport == transport_type::UDP
+				&& nowUs >= CookieExpiryUs) {
+				SendHello(nowUs);
 			}
 			// TCP loses nothing: one HELLO and one AUTH are enough.
 			else if (Config.Transport == transport_type::UDP && nowUs >= NextResendUs) {
@@ -511,12 +556,11 @@ void client_core::Receive(message& datagram, tcp_connection* connection) {
 }
 
 void client_core::ReceiveHandshake(const packet_header& header, std::span<const uint8_t> datagram, uint64_t nowUs) {
-	if (header.DataType != data_type::AUTH || header.PayloadSize == 0) return;
-	const std::span<const uint8_t> payload = PayloadOf(datagram);
-
 	// Not sealed: the server has no keys yet. Only a CHALLENGE, or a REJECT of the HELLO (full, stopping).
 	if (header.PacketNumber == 0) {
 		if (header.ClientId != 0 || Phase != handshake_phase::HELLO) return;
+		const std::span<const uint8_t> payload = UnsealedPayloadOf(datagram, data_type::AUTH);
+		if (payload.empty()) return;
 		const auto type = static_cast<auth_type>(payload[0]);
 		if (type == auth_type::CHALLENGE) {
 			ReceiveChallenge(payload, nowUs);
@@ -532,7 +576,7 @@ void client_core::ReceiveHandshake(const packet_header& header, std::span<const 
 
 void client_core::ReceiveChallenge(std::span<const uint8_t> payload, uint64_t nowUs) {
 	challenge_payload challenge;
-	if (payload.size() != sizeof(challenge_payload) || !ReadPayload(payload, challenge)) return;
+	if (payload.size() != sizeof(challenge_payload) || !ReadPayload(payload, challenge) || challenge.CookieLifetimeMs == 0) return;
 	// Signed by the identity the client pinned, or not from its server: someone else's answer is ignored, the real one may
 	// still come.
 	crypto::signature signature;
@@ -562,10 +606,15 @@ void client_core::ReceiveChallenge(std::span<const uint8_t> payload, uint64_t no
 	crypto::Seal({ authBytes.data() + sizeof(auth_payload), credentialsSize }, tag, Keys.Auth, crypto::nonce{},
 		{ authBytes.data(), sizeof(auth_payload) }, Credentials);
 	std::memcpy(authBytes.data() + sizeof(auth_payload) + credentialsSize, tag.data(), PacketTagSize);
-	HandshakeSize = WriteDatagram(HandshakeDatagram, AuthHeader(nowUs), { authBytes.data(), sizeof(auth_payload) + credentialsSize + PacketTagSize });
+	HandshakeSize = WriteUnsealed(HandshakeDatagram, AuthHeader(nowUs), data_type::AUTH,
+		{ authBytes.data(), sizeof(auth_payload) + credentialsSize + PacketTagSize });
 
 	Phase = handshake_phase::AUTH;
-	AnswerDeadlineUs = nowUs + MsToUs(Config.Session.HandshakeTimeoutMs);
+	if (!HasChallenge) AnswerDeadlineUs = nowUs + MsToUs(Config.Session.HandshakeTimeoutMs);
+	HasChallenge = true;
+	// From the receipt, not from CookieTime: the clocks differ. The last AUTH sent before then may arrive late; the next
+	// CHALLENGE costs a round trip.
+	CookieExpiryUs = nowUs + MsToUs(challenge.CookieLifetimeMs);
 	// The server sends PENDING in answer to a repeated AUTH, and TCP repeats none: the open connection shows the server
 	// is there, so the client waits for the decision at once.
 	if (Config.Transport == transport_type::TCP) WaitForDecision(nowUs);
@@ -589,8 +638,13 @@ void client_core::ReceiveAnswer(const packet_header& header, std::span<const uin
 	crypto::mac tag;
 	std::memcpy(tag.data(), opened.data() + HeaderSize + textSize, PacketTagSize);
 	if (!crypto::OpenPacket(text, tag, Keys.ServerToClient, header.PacketNumber, { opened.data(), HeaderSize })) return;
+	// The answer travels alone, in one AUTH frame.
+	uint32_t offset = 0;
+	frame value;
+	if (!ReadFrame(text, offset, value) || value.Type != data_type::AUTH || value.Data.empty()) return;
+	const std::span<const uint8_t> payload = value.Data;
 
-	switch (static_cast<auth_type>(text[0])) {
+	switch (static_cast<auth_type>(payload[0])) {
 		case auth_type::PENDING:
 			PendingClientId = header.ClientId;
 			PendingSignature = header.Signature;
@@ -598,12 +652,12 @@ void client_core::ReceiveAnswer(const packet_header& header, std::span<const uin
 			break;
 		case auth_type::REJECT: {
 			reject_payload reject;
-			if (ReadPayload(text, reject)) FailAttempt(FromWire(reject.Reason), nowUs);
+			if (ReadPayload(payload, reject)) FailAttempt(FromWire(reject.Reason), nowUs);
 			break;
 		}
 		case auth_type::ACCEPT: {
 			accept_payload accept;
-			if (ReadPayload(text, accept)) OpenSession(header, accept, nowUs);
+			if (ReadPayload(payload, accept)) OpenSession(header, accept, nowUs);
 			break;
 		}
 		default:
@@ -673,8 +727,12 @@ void client::Disconnect() {
 	m_State->Disconnect();
 }
 
-bool client::Send(data_type type, std::span<const uint8_t> data) {
-	return m_State->Send(type, data);
+bool client::Send(data_type type, std::span<const uint8_t> data, bool isFlushed) {
+	return m_State->Send(type, data, isFlushed);
+}
+
+bool client::Flush() {
+	return m_State->Flush();
 }
 
 uint32_t client::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {

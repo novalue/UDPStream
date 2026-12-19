@@ -1,14 +1,19 @@
 #pragma once
 
 // net::session_link: the per-packet engine of one session, the same on the server and the client once the handshake is
-// done. It cuts messages into fragments and reassembles them, resends COMMANDs until acknowledged and delivers them in
-// order, drops duplicates and replays, rolls the Signature, measures the round-trip time and sends the heartbeats. It
-// seals every packet it sends and opens every packet it receives, dropping those altered, forged or already received.
-// It never touches a socket: datagrams go out through link_host::SendDatagram and complete messages come out through
-// link_host::DeliverMessage. It is used by one thread at a time (the network thread owning the session), and time is
-// passed in, as microseconds of NowUs(), so tests can drive it with a simulated clock.
+// done. It packs the messages sent together into shared packets, cuts larger ones into fragments and reassembles them,
+// resends COMMANDs until acknowledged and delivers them in order, drops duplicates and replays, rolls the Signature,
+// measures the round-trip time and sends the heartbeats. It seals every packet it sends and opens every packet it
+// receives, dropping those altered, forged or already received. It never touches a socket: datagrams go out through
+// link_host::SendDatagram and complete messages come out through link_host::DeliverMessage. It is used by one thread at a
+// time (the network thread owning the session), and time is passed in, as microseconds of NowUs(), so tests can drive it
+// with a simulated clock.
 //
-// A session runs over UDP or TCP, as its client chose. Both send the same packets (header, fragments, sealing,
+// Packing: a frame sent is added to the packet being filled, which leaves when the next frame does not fit, or when a
+// call flushes it: Send and SendReliable unless asked not to, Flush, FlushAck, Tick, and the calls sending handshake
+// answers, DISCONNECT, PROBE and ECHO_REQUEST. Frames received are handled in the order of their packet.
+//
+// A session runs over UDP or TCP, as its client chose. Both send the same packets (header, frames, sealing,
 // heartbeats, echo, Signature roll); over TCP, whose connection is ordered and reliable, COMMANDs are sent once and
 // never acknowledged or resent, packet numbers only have to grow (the sender may drop stale AUDIO and VIDEO before
 // writing them), each COMMAND must be the next one, and the session never moves to another address.
@@ -50,8 +55,9 @@ inline constexpr uint32_t ReplayWindow = 64;
 inline constexpr uint32_t PacketReplayWindow = 1024;
 // Unreliable messages being reassembled at once per channel: a new one replaces the oldest.
 inline constexpr uint32_t MaxPartialMessages = 8;
-// A COMMAND is resent after 1.5 x RTT within these bounds, the delay doubling at each resend.
-inline constexpr uint64_t MinResendDelayUs = 20'000;
+// A COMMAND is resent after 1.5 x RTT within these bounds, the delay doubling at each resend. The floor is above the
+// queueing a busy receiver adds: losses are found sooner by the acknowledgements (LossDelayUs).
+inline constexpr uint64_t MinResendDelayUs = 50'000;
 inline constexpr uint64_t MaxResendDelayUs = 1'000'000;
 // An unreliable message missing fragments is dropped after 2 x RTT within these bounds.
 inline constexpr uint64_t MinReassemblyUs = 50'000;
@@ -107,10 +113,12 @@ enum class transport_type : uint8_t {
 	TCP,  // one ordered, reliable connection: COMMANDs are sent once, and the session stays on its connection
 };
 
+// What a packet did, for the most telling of its frames: PROBE_ACKED, then TOO_LARGE or NO_MEMORY, then IGNORED, then
+// ACCEPTED. MALFORMED and DISCONNECTED stop at their frame, after the frames before it were handled.
 enum class receive_status : uint8_t {
-	ACCEPTED,         // processed; a message may have been delivered
+	ACCEPTED,         // processed; messages may have been delivered
 	IGNORED,          // duplicate message, a late copy, or an echo reply: normal on a lossy path
-	REPLAYED,         // dropped before opening: a packet number already received or too old, or an unexpected echo reply
+	REPLAYED,         // dropped: a packet number already received or too old, or an unexpected echo reply
 	BAD_SIGNATURE,    // dropped silently: the sender does not hold the session
 	BAD_MAC,          // dropped silently: not sealed by the peer, or altered on the way
 	MALFORMED,        // inconsistent fragments or payload
@@ -127,6 +135,13 @@ constexpr bool IsFromPeer(receive_status status) noexcept {
 		&& status != receive_status::MALFORMED;
 }
 
+// What session_link::Unseal did with a datagram, for its Receive.
+enum class unseal_result : uint8_t {
+	SEALED,   // left for Receive to open
+	OPENED,   // opened in place
+	BAD_MAC,  // not sealed by the peer: Receive drops it after its other checks
+};
+
 struct link_stats {
 	uint64_t DatagramsSent = 0;
 	uint64_t DatagramsReceived = 0;
@@ -136,6 +151,8 @@ struct link_stats {
 	uint64_t MessagesDelivered = 0;
 	// COMMAND transmissions after the first.
 	uint64_t Resends = 0;
+	// Of those, sent before the resend delay: a COMMAND sent later was acknowledged first.
+	uint64_t FastResends = 0;
 	// Unreliable messages dropped with fragments missing.
 	uint64_t IncompleteDropped = 0;
 	uint64_t DuplicatesDropped = 0;
@@ -151,7 +168,8 @@ enum class datagram_route : uint8_t { PEER, CANDIDATE };
 // What a session_link needs from its owner (the server session or the client).
 class link_host {
 public:
-	virtual void SendDatagram(session_link& link, std::span<const uint8_t> datagram, datagram_route route) = 0;
+	// contents: for a TCP send queue falling behind (see tcp_connection::Send).
+	virtual void SendDatagram(session_link& link, std::span<const uint8_t> datagram, datagram_route route, packet_contents contents) = 0;
 	// A complete message: read it in place, or std::move it to keep it.
 	virtual void DeliverMessage(session_link& link, message& received) = 0;
 	// An unpredictable, non-zero value, for the Signatures the server hands out.
@@ -225,30 +243,53 @@ public:
 	// application since Open.
 	void Restart(uint64_t nowUs) noexcept;
 
-	// AUDIO, VIDEO or RAW, cut into fragments and sent now. False for another type, or a message above MaxMessageSize.
-	bool Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs);
+	// AUDIO, VIDEO or RAW, cut into fragments when larger than MaxFragmentPayload. False for another type, or a message
+	// above MaxMessageSize. isFlushed false leaves the last packet to fill for the next messages: see Flush.
+	bool Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true);
 	// A COMMAND, delivered in order. Over UDP it is kept and resent until acknowledged: false when ReliableWindow COMMANDs
 	// are in flight or the pool has no room to keep it. Over TCP it is sent once and not kept. False above
-	// MaxReliableMessageSize.
-	bool SendReliable(std::span<const uint8_t> data, uint64_t nowUs);
-	// An AUTH-channel answer (PENDING, ACCEPT, REJECT) carrying this session's ClientId and Signature, sealed.
+	// MaxReliableMessageSize. isFlushed as for Send.
+	bool SendReliable(std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true);
+	// Sends the packet being filled, if any: what Send and SendReliable left with isFlushed false, and the frames the link
+	// added itself (heartbeats, PROBE_ACK).
+	void Flush(uint64_t nowUs);
+	// An AUTH-channel answer (PENDING, ACCEPT, REJECT) carrying this session's ClientId and Signature, sealed, alone in its
+	// packet.
 	void SendAuth(std::span<const uint8_t> payload, uint64_t nowUs);
+	// After the frames waiting, in their packet.
 	void SendDisconnect(close_reason reason, uint64_t nowUs);
-	// Server: asks the new address to answer PROBE_ACK with this nonce. Sent through datagram_route::CANDIDATE.
+	// Server: asks the new address to answer PROBE_ACK with this nonce. Sent alone through datagram_route::CANDIDATE, after
+	// the frames waiting are flushed to the peer.
 	void SendProbe(uint64_t nonce, uint64_t nowUs);
-	// Sends a packet the peer reflects; its round trip lands in Stats().LastEchoRttUs. Only the last one sent is measured.
+	// Sends an empty packet the peer reflects, after flushing; its round trip lands in Stats().LastEchoRttUs. Only the last
+	// one sent is measured.
 	void SendEchoRequest(uint64_t nowUs);
 
 	// The peer moved to a new address: the round-trip time starts again from this sample, and COMMANDs waiting for their
 	// acknowledgement are resent at the next Tick.
 	void ResetPath(uint64_t rttSampleUs, uint64_t nowUs) noexcept;
 
-	// A datagram of this session: `datagram` holds it whole and `header` was read from it by ReadHeader. The datagram
-	// may be delivered in place (a message in one fragment) and is then moved from.
-	receive_status Receive(const packet_header& header, message& datagram, uint64_t nowUs);
+	// A datagram of this session: `datagram` holds it whole and `header` was read from it by ReadHeader. Its last frame may
+	// be delivered in place (a message not fragmented), the datagram then being moved from. `unsealed`: what Unseal did
+	// with it. Frames the link answers (heartbeat, PROBE_ACK) wait in the packet being filled: the owner calls FlushAck
+	// after its batch of datagrams.
+	receive_status Receive(const packet_header& header, message& datagram, uint64_t nowUs,
+		unseal_result unsealed = unseal_result::SEALED);
+	// Opens the datagram's payload in place for Receive, reading nothing of the link but the keys Open set: the owner may
+	// call it outside the lock of its other calls, while one of them runs, so they do not wait for the decryption. Echo
+	// packets are left sealed: a reply is the request as it came, and opens with the other key.
+	unseal_result Unseal(const packet_header& header, message& datagram) const noexcept;
 
-	// Resends, heartbeats, delayed acknowledgements and reassembly timeouts: call it often (every few milliseconds).
+	// Resends, heartbeats, delayed acknowledgements and reassembly timeouts, then FlushAck: call it often (every few
+	// milliseconds).
 	void Tick(uint64_t nowUs);
+	// Flush, or else an empty packet when acknowledgements are owed for COMMANDs received. The owner calls it after each
+	// batch of datagrams: waiting for the next Tick would delay them by its period, or more where timers are coarse, and
+	// the peer would resend.
+	void FlushAck(uint64_t nowUs);
+	bool IsAckPending() const noexcept { return m_IsAckPending; }
+	// Frames wait in the packet being filled.
+	bool IsFlushPending() const noexcept { return m_PendingSize != 0; }
 
 	uint32_t ClientId() const noexcept { return m_ClientId; }
 	uint32_t Signature() const noexcept { return m_Signature; }
@@ -283,6 +324,9 @@ private:
 	struct reliable_outgoing {
 		message Data;
 		uint64_t FirstSentUs = 0;
+		uint64_t LastSentUs = 0;
+		// Of the last transmission's last fragment: orders the transmissions of all COMMANDs.
+		uint64_t LastPacketNumber = 0;
 		uint64_t NextResendUs = 0;
 		uint64_t ResendDelayUs = 0;
 		uint16_t Transmissions = 0;  // 0 while the slot is free
@@ -296,12 +340,14 @@ private:
 	static int ChannelOf(data_type type) noexcept;
 	static int32_t Distance(uint32_t from, uint32_t to) noexcept { return static_cast<int32_t>(to - from); }
 
-	packet_header MakeHeader(data_type type, uint32_t sequence, uint64_t nowUs) const noexcept;
-	// Sealed with the next packet number, returned (0 when the payload does not fit).
-	uint64_t SendPacket(const packet_header& header, std::span<const uint8_t> payload, datagram_route route = datagram_route::PEER);
-	void SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs);
-	uint64_t SendControl(std::span<const uint8_t> payload, uint64_t nowUs, packet_flags flags = packet_flags::NONE,
-		datagram_route route = datagram_route::PEER);
+	// Adds a frame to the packet being filled, sending that packet first when the frame does not fit. Returns the number
+	// of the packet the frame will travel in.
+	uint64_t AppendFrame(const frame& value, uint64_t nowUs);
+	uint64_t AppendControl(std::span<const uint8_t> payload, uint64_t nowUs);
+	// Seals the packet being filled, even empty, with the next packet number, returned, and sends it.
+	uint64_t SendPending(uint64_t nowUs, packet_flags flags = packet_flags::NONE, datagram_route route = datagram_route::PEER);
+	// Returns the number of the packet the last fragment travels in.
+	uint64_t SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs);
 	void SendHeartbeat(uint64_t nowUs);
 	receive_status ReceiveEchoReply(const packet_header& header, std::span<uint8_t> text, const crypto::mac& tag, uint64_t datagramSize,
 		uint64_t nowUs);
@@ -317,14 +363,23 @@ private:
 	void RollSignature(uint32_t signature, uint64_t nowUs) noexcept;
 	void AddRttSample(uint64_t sampleUs) noexcept;
 	uint64_t ResendDelayUs() const noexcept;
+	uint64_t LossDelayUs() const noexcept;
 	uint64_t ReassemblyTimeoutUs() const noexcept;
 
 	void ProcessAcks(uint32_t ack, uint32_t ackBits, uint64_t nowUs);
 	void Acknowledge(uint32_t sequence, uint64_t nowUs);
+	void ResendLost(uint64_t nowUs);
+	void Resend(uint32_t sequence, reliable_outgoing& slot, uint64_t nowUs);
+	// The frames of an opened datagram, in order.
+	receive_status ReceiveFrames(const packet_header& header, message& datagram, uint64_t nowUs);
 	receive_status ReceiveControl(const packet_header& header, std::span<const uint8_t> payload, uint64_t nowUs);
-	receive_status ReceiveUnreliable(const packet_header& header, message& datagram, uint64_t nowUs);
-	receive_status ReceiveReliable(const packet_header& header, message& datagram, uint64_t nowUs);
-	void Stamp(message& received, const packet_header& header) const noexcept;
+	// isLast: the packet's last frame, whose data may be taken in place.
+	receive_status ReceiveUnreliable(const packet_header& header, const frame& value, message& datagram, bool isLast, uint64_t nowUs);
+	receive_status ReceiveReliable(const packet_header& header, const frame& value, message& datagram, bool isLast);
+	// The frame's data as a message of its own: the datagram, moved, for the last frame; a copy otherwise (empty when the
+	// pool is full).
+	message TakeFrame(const frame& value, message& datagram, bool isLast);
+	void Stamp(message& received, const packet_header& header, const frame& value) const noexcept;
 	void Deliver(message& received);
 	void DeliverReliableInOrder();
 	void UpdateAckBits() noexcept;
@@ -343,6 +398,10 @@ private:
 	crypto::secret_key m_SendKey;
 	crypto::secret_key m_ReceiveKey;
 	uint64_t m_NextPacketNumber = 1;
+	// The packet being filled: its header is written when sent, its frames follow. It travels as m_NextPacketNumber.
+	std::array<uint8_t, MaxDatagramSize> m_Pending;
+	uint32_t m_PendingSize = 0;
+	packet_contents m_PendingContents;
 	// Newest packet number received, and in m_PacketWindow bit (n % PacketReplayWindow) whether n was, for the
 	// PacketReplayWindow numbers up to it (UDP only).
 	uint64_t m_HighestPacketNumber = 0;
@@ -366,6 +425,7 @@ private:
 	// RFC 6298 smoothing.
 	uint64_t m_SmoothedRttUs;
 	uint64_t m_RttVariationUs;
+	uint64_t m_LatestRttUs;
 	bool m_HasRttSample = false;
 
 	std::array<unreliable_channel, UnreliableChannels> m_Unreliable;
@@ -374,12 +434,15 @@ private:
 	uint32_t m_NextReliableSequence = 1;
 	// Oldest COMMAND not acknowledged; equal to m_NextReliableSequence when none is in flight.
 	uint32_t m_OldestUnacked = 1;
+	// LastPacketNumber of the latest transmission acknowledged (first transmissions only: a resent COMMAND does not tell
+	// which one was). Those sent before it and still unacknowledged after LossDelayUs are lost (RFC 8985).
+	uint64_t m_AckedPacketNumber = 0;
 
 	detail::sequence_ring<reliable_incoming> m_Incoming;
 	// Cumulative: every COMMAND up to m_Ack was delivered. Bit i of m_AckBits: m_Ack + 2 + i is held, waiting for the gap.
 	uint32_t m_Ack = 0;
 	uint32_t m_AckBits = 0;
-	// A COMMAND arrived and no packet carried the acknowledgement yet: Tick sends an ACK.
+	// A COMMAND arrived and no packet carried the acknowledgement yet: FlushAck or Tick sends a packet.
 	bool m_IsAckPending = false;
 
 	close_reason m_PeerCloseReason = close_reason::NONE;
@@ -455,7 +518,7 @@ using session_instance = core::fsm_instance<server_session, session_event_info, 
 // What a server_session needs from its server.
 class server_session_host {
 public:
-	virtual void SendDatagram(server_session& session, const endpoint& to, std::span<const uint8_t> datagram) = 0;
+	virtual void SendDatagram(server_session& session, const endpoint& to, std::span<const uint8_t> datagram, packet_contents contents) = 0;
 	// A complete message: read it in place, or std::move it to keep it.
 	virtual void DeliverMessage(server_session& session, message& received) = 0;
 	// An unpredictable, non-zero value, for the Signatures handed out.
@@ -503,9 +566,11 @@ public:
 	// The client sent its AUTH again.
 	void RepeatAuth(uint64_t nowUs);
 
-	// A datagram of this session from any address, taken while CONNECTED or MIGRATING; while AUTHENTICATING, only a
-	// DISCONNECT is.
-	receive_status Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs);
+	// A datagram of this session from any address, taken while CONNECTED or MIGRATING. While AUTHENTICATING the client has
+	// no session to send messages with: they are dropped, only a DISCONNECT counts. `unsealed`: what Link().Unseal did
+	// with it.
+	receive_status Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs,
+		unseal_result unsealed = unseal_result::SEALED);
 	void Tick(uint64_t nowUs);
 
 	// The state entered last, also right during its entry actions (the instance updates its own after them).
@@ -521,7 +586,7 @@ public:
 	session_instance& Fsm() noexcept { return m_Fsm; }
 
 private:
-	void SendDatagram(session_link& link, std::span<const uint8_t> datagram, datagram_route route) override;
+	void SendDatagram(session_link& link, std::span<const uint8_t> datagram, datagram_route route, packet_contents contents) override;
 	void DeliverMessage(session_link& link, message& received) override;
 	uint32_t NextSignature() override;
 

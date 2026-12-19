@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -71,9 +72,19 @@ struct entry_event {
 	message Data;
 };
 
-// One client: its session, and the handler calls waiting for it. The I/O thread feeds and ticks the session, other threads
-// send, accept or close through it, all under Lock; the worker running the entry makes the session and calls the handler,
-// outside Lock, so the handler may call the server back.
+// A session packet as the I/O thread read it, waiting for a worker to open it.
+struct received_packet {
+	packet_header Header;
+	endpoint From;
+	message Datagram;
+	unseal_result Unsealed = unseal_result::SEALED;
+	// Not a packet: the TCP connection ended there, and the session closes for this reason once the packets before are in.
+	close_reason Closing = close_reason::NONE;
+};
+
+// One client: its session, and the handler calls waiting for it. The I/O thread queues the session's packets and ticks the
+// session; its Receiver opens the packets on a worker; other threads send, accept or close through it; all under Lock. The
+// worker running the entry makes the session and calls the handler, outside Lock, so the handler may call the server back.
 struct session_entry final : work_item, server_session_host, std::enable_shared_from_this<session_entry> {
 	session_entry(server_state& server, uint32_t clientId, transport_type transport, const endpoint& address,
 		std::shared_ptr<tcp_connection> connection, uint64_t cookieHash, const crypto::public_key& clientKey,
@@ -102,10 +113,31 @@ struct session_entry final : work_item, server_session_host, std::enable_shared_
 	bool IsClosed = false;
 	// Closed before the worker made the session: the handshake is dropped.
 	bool IsAbandoned = false;
+	// While the handler runs: the messages it sends are packed, and written when it returns.
+	bool IsCorked = false;
 
 	// Worker only (the entry runs on one thread at a time).
 	std::unique_ptr<handshake_job> Handshake;
 	std::vector<entry_event> Dispatching;
+
+	// Opens the session's packets, apart from the handler calls: a slow handler does not hold its client's acknowledgements
+	// back. Scheduled through the entry, which it keeps alive.
+	struct receiver final : work_item {
+		explicit receiver(session_entry& entry) noexcept : Entry(entry) {}
+		session_entry& Entry;
+
+	protected:
+		bool Run() override;
+	};
+	receiver Receiver{ *this };
+	// Packets waiting for the Receiver. A lock of their own: the I/O thread queues without waiting for a packet being opened.
+	nv::mutex InboxLock;
+	std::vector<received_packet> Inbox;
+	// Receiver only.
+	std::vector<received_packet> Receiving;
+	// I/O thread only: the packets of the current I/O batch, moved to Inbox at its end, so a batch costs one lock and one
+	// wake-up of a worker rather than one per packet.
+	std::vector<received_packet> Staged;
 
 	// Under Lock: the entry runs soon, if it is not about to already.
 	void Wake();
@@ -117,10 +149,12 @@ protected:
 
 private:
 	void RunHandshake();
+	// Receiver: opens the packets queued, one at a time under Lock, so Tick and the senders wait for one packet at most.
+	void ReceiveQueued();
 	void Push(entry_event_type type, close_reason reason, message* data);
 
 	// server_session_host: called by the session, so under Lock.
-	void SendDatagram(server_session& session, const endpoint& to, std::span<const uint8_t> datagram) override;
+	void SendDatagram(server_session& session, const endpoint& to, std::span<const uint8_t> datagram, packet_contents contents) override;
 	void DeliverMessage(server_session& session, message& received) override;
 	uint32_t NextSignature() override;
 	void OnSessionConnected(server_session& session) override;
@@ -167,6 +201,8 @@ struct server_state final : io_handler {
 	// The rest of this block belongs to the I/O thread.
 	std::vector<uint32_t> FreeSlots;
 	std::vector<std::shared_ptr<session_entry>> Active;
+	// Entries with packets in Staged.
+	std::vector<std::shared_ptr<session_entry>> Staging;
 	// CookieHash of each entry's AUTH -> its ClientId: a repeated AUTH finds its session.
 	std::unordered_map<uint64_t, uint32_t> Handshakes;
 	std::unordered_map<tcp_connection*, connection_record> Connections;
@@ -186,6 +222,7 @@ struct server_state final : io_handler {
 	std::atomic<uint32_t> ConnectionCount{ 0 };
 	std::atomic<uint64_t> MessagesDropped{ 0 };
 	std::atomic<uint64_t> HandshakesFailed{ 0 };
+	std::atomic<uint64_t> DatagramsDropped{ 0 };
 	// Entries scheduled or running with work left: Stop waits for none before stopping the workers.
 	std::atomic<uint32_t> BusyEntries{ 0 };
 
@@ -228,6 +265,8 @@ struct server_state final : io_handler {
 	}
 
 	uint32_t RunIo(uint32_t maxWaitMs);
+	// The packets staged during the I/O batch go to their Receivers.
+	void HandOver();
 	void Tick(uint64_t nowUs);
 	void Housekeeping(uint64_t nowUs);
 	void RemoveActive(size_t index);
@@ -236,12 +275,13 @@ struct server_state final : io_handler {
 
 	void Receive(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection);
 	void ReceiveHello(transport_type transport, const endpoint& from, std::span<const uint8_t> payload, tcp_connection* connection);
-	void ReceiveAuth(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection);
+	void ReceiveAuth(transport_type transport, const endpoint& from, std::span<const uint8_t> payload, message& datagram,
+		tcp_connection* connection);
 	void ReceiveSession(transport_type transport, const endpoint& from, const packet_header& header, message& datagram,
 		tcp_connection* connection);
 
-	// An unsealed answer of the handshake (or UNKNOWN_SESSION).
-	void Reply(transport_type transport, const endpoint& to, tcp_connection* connection, const packet_header& header,
+	// An unsealed answer of the handshake (or UNKNOWN_SESSION): one frame of this type.
+	void Reply(transport_type transport, const endpoint& to, tcp_connection* connection, const packet_header& header, data_type type,
 		std::span<const uint8_t> payload);
 	void ReplyReject(transport_type transport, const endpoint& to, tcp_connection* connection, close_reason reason);
 
@@ -275,6 +315,7 @@ void session_entry::Push(entry_event_type type, close_reason reason, message* da
 	event.Type = type;
 	event.Reason = reason;
 	if (data) event.Data = std::move(*data);
+	// Not at the end of the Receiver's batch: the handler answers meanwhile, and its answers carry the acknowledgements.
 	Wake();
 }
 
@@ -284,6 +325,8 @@ bool session_entry::Run() {
 	{
 		std::scoped_lock lock(Lock);
 		Dispatching.swap(Events);
+		// The handler's answers are packed together and sent when it returns.
+		IsCorked = !Dispatching.empty();
 	}
 	for (entry_event& event : Dispatching) {
 		switch (event.Type) {
@@ -295,11 +338,66 @@ bool session_entry::Run() {
 	Dispatching.clear();
 
 	std::scoped_lock lock(Lock);
+	// With more to run, only the answers: the acknowledgements wait for the next answers.
+	if (Session && !IsClosed) {
+		if (Events.empty()) Session->Link().FlushAck(NowUs());
+		else Session->Link().Flush(NowUs());
+	}
+	if (IsCorked) {
+		IsCorked = false;
+		if (Transport == transport_type::TCP) Connection->Flush();
+	}
 	// More came during the calls: run again, after the entries already waiting.
 	if (!Events.empty()) return true;
 	IsWakePending = false;
 	Server.BusyEntries.fetch_sub(1, std::memory_order_release);
 	return false;
+}
+
+bool session_entry::receiver::Run() {
+	Entry.ReceiveQueued();
+	return false;
+}
+
+void session_entry::ReceiveQueued() {
+	{
+		std::scoped_lock lock(InboxLock);
+		Receiving.swap(Inbox);
+	}
+	// The worker has not made the session yet: the client cannot have its keys either. Once made, it is never unmade.
+	server_session* session = nullptr;
+	{
+		std::scoped_lock lock(Lock);
+		if (Session) session = &*Session;
+	}
+	if (!session) {
+		if (!Receiving.empty() && Receiving.back().Closing != close_reason::NONE) {
+			std::scoped_lock lock(Lock);
+			Close(Receiving.back().Closing, NowUs());
+		}
+		Receiving.clear();
+		return;
+	}
+	// Opened outside Lock, so Tick and the senders do not wait for it: Unseal reads only the keys. Then Lock once for the
+	// batch: taken per packet, the handler's Send and this would keep taking it from each other.
+	for (received_packet& packet : Receiving) {
+		if (packet.Closing == close_reason::NONE) packet.Unsealed = session->Link().Unseal(packet.Header, packet.Datagram);
+	}
+	std::scoped_lock lock(Lock);
+	const uint64_t nowUs = NowUs();
+	for (received_packet& packet : Receiving) {
+		if (packet.Closing != close_reason::NONE) {
+			Close(packet.Closing, nowUs);
+			continue;
+		}
+		const receive_status status = session->Receive(packet.Header, packet.Datagram, packet.From, nowUs, packet.Unsealed);
+		// Over TCP the stream is the client's alone: a packet not from it means the connection is broken or not the client's.
+		if (Transport == transport_type::TCP && !IsFromPeer(status)) Close(close_reason::PROTOCOL_ERROR, nowUs);
+	}
+	Receiving.clear();
+	// The acknowledgements, once for the batch. While the entry is to run, the handler's answers carry them and it sends
+	// the rest when it returns; Tick does if it is slow.
+	if (!IsClosed && !IsWakePending) session->Link().FlushAck(nowUs);
 }
 
 void session_entry::RunHandshake() {
@@ -311,8 +409,8 @@ void session_entry::RunHandshake() {
 	bool isOpened = crypto::KeyExchange(shared, job->ServerSecret, job->ClientKey);
 	if (isOpened) {
 		keys = crypto::DeriveSessionKeys(shared, job->ClientKey, job->ServerPublic);
-		// auth_payload, the credentials, their tag; auth_payload is authenticated with them.
-		const std::span<uint8_t> payload = job->Datagram.Data().subspan(HeaderSize);
+		// auth_payload, the credentials, their tag; auth_payload is authenticated with them. ReceiveAuth checked the frame.
+		const std::span<uint8_t> payload = job->Datagram.Data().subspan(HeaderSize + FrameHeaderSize);
 		const size_t credentialsSize = payload.size() - sizeof(auth_payload) - PacketTagSize;
 		credentials = payload.subspan(sizeof(auth_payload), credentialsSize);
 		crypto::mac tag;
@@ -345,9 +443,9 @@ void session_entry::RunHandshake() {
 	Server.Handler.OnAuthenticate(Server.Owner, ClientId, request);
 }
 
-void session_entry::SendDatagram(server_session&, const endpoint& to, std::span<const uint8_t> datagram) {
+void session_entry::SendDatagram(server_session&, const endpoint& to, std::span<const uint8_t> datagram, packet_contents contents) {
 	if (Transport == transport_type::UDP) Server.Udp->SendTo(to, datagram);
-	else Connection->Send(datagram);
+	else Connection->Send(datagram, contents, !IsCorked);
 }
 
 void session_entry::DeliverMessage(server_session&, message& received) {
@@ -464,6 +562,9 @@ void server_state::Stop() {
 	for (const std::shared_ptr<tcp_connection>& connection : connections) connection->Close(true);
 	const uint64_t lingerEndUs = NowUs() + MsToUs(Config.Io.LingerMs);
 	while (!Connections.empty() && NowUs() < lingerEndUs) Loop->RunOnce(10);
+	// What came meanwhile is for closed sessions.
+	for (const std::shared_ptr<session_entry>& entry : Staging) entry->Staged.clear();
+	Staging.clear();
 
 	// The last handler calls (OnDisconnected), on the workers and this thread, then the workers stop.
 	while (BusyEntries.load(std::memory_order_acquire) > 0) {
@@ -480,9 +581,34 @@ uint32_t server_state::RunIo(uint32_t maxWaitMs) {
 	if (nowUs >= NextTickUs) Tick(nowUs);
 	const uint64_t untilTickMs = (NextTickUs - nowUs + 999) / 1000;
 	const uint32_t events = Loop->RunOnce(static_cast<uint32_t>((std::min)(static_cast<uint64_t>(maxWaitMs), untilTickMs)));
+	HandOver();
 	nowUs = NowUs();
 	if (nowUs >= NextTickUs) Tick(nowUs);
 	return events;
+}
+
+void server_state::HandOver() {
+	for (const std::shared_ptr<session_entry>& entry : Staging) {
+		bool isFirst;
+		{
+			std::scoped_lock lock(entry->InboxLock);
+			isFirst = entry->Inbox.empty();
+			size_t kept = entry->Staged.size();
+			// A TCP packet is never dropped: the client sends its COMMANDs once over TCP.
+			if (entry->Transport == transport_type::UDP) {
+				const size_t room = Config.ReceiveQueueSize - (std::min)(entry->Inbox.size(), size_t{ Config.ReceiveQueueSize });
+				kept = (std::min)(kept, room);
+				DatagramsDropped.fetch_add(entry->Staged.size() - kept, std::memory_order_relaxed);
+			}
+			if (isFirst && kept == entry->Staged.size()) entry->Inbox.swap(entry->Staged);
+			else std::move(entry->Staged.begin(), entry->Staged.begin() + kept, std::back_inserter(entry->Inbox));
+			isFirst = isFirst && !entry->Inbox.empty();
+		}
+		entry->Staged.clear();
+		// Otherwise the Receiver is queued already, or running and takes the packets before it finishes.
+		if (isFirst) Scheduler->Schedule(std::shared_ptr<work_item>(entry, &entry->Receiver));
+	}
+	Staging.clear();
 }
 
 void server_state::Tick(uint64_t nowUs) {
@@ -551,9 +677,9 @@ void server_state::FailConnection(tcp_connection& connection) {
 }
 
 void server_state::Reply(transport_type transport, const endpoint& to, tcp_connection* connection, const packet_header& header,
-	std::span<const uint8_t> payload) {
+	data_type type, std::span<const uint8_t> payload) {
 	std::array<uint8_t, MaxDatagramSize> bytes;
-	const uint32_t size = WriteDatagram(bytes, header, payload);
+	const uint32_t size = WriteUnsealed(bytes, header, type, payload);
 	if (size == 0) return;
 	if (transport == transport_type::UDP) Udp->SendTo(to, { bytes.data(), size });
 	else connection->Send({ bytes.data(), size });
@@ -561,11 +687,10 @@ void server_state::Reply(transport_type transport, const endpoint& to, tcp_conne
 
 void server_state::ReplyReject(transport_type transport, const endpoint& to, tcp_connection* connection, close_reason reason) {
 	packet_header header;
-	header.DataType = data_type::AUTH;
 	header.Timestamp = NowUs();
 	reject_payload reject;
 	reject.Reason = reason;
-	Reply(transport, to, connection, header, BytesOf(reject));
+	Reply(transport, to, connection, header, data_type::AUTH, BytesOf(reject));
 }
 
 void server_state::OnDatagram(udp_socket&, const endpoint& from, message& datagram) {
@@ -594,8 +719,9 @@ void server_state::OnDisconnected(tcp_connection& connection, disconnect_reason 
 			if (reason == disconnect_reason::MALFORMED) closeReason = close_reason::PROTOCOL_ERROR;
 			// The client does not read what it is sent.
 			else if (reason == disconnect_reason::QUEUE_FULL) closeReason = close_reason::RELIABLE_TIMEOUT;
-			std::scoped_lock lock(entry->Lock);
-			entry->Close(closeReason, NowUs());
+			// After the packets read before the end, which the Receiver has not opened yet: the client's last COMMANDs.
+			if (entry->Staged.empty()) Staging.push_back(entry->shared_from_this());
+			entry->Staged.emplace_back().Closing = closeReason;
 		}
 	}
 	Connections.erase(&connection);
@@ -624,11 +750,12 @@ void server_state::Receive(transport_type transport, const endpoint& from, messa
 		ReceiveSession(transport, from, header, datagram, connection);
 		return;
 	}
-	if (header.DataType != data_type::AUTH || header.PacketNumber != 0 || header.FragmentCount != 1 || header.PayloadSize == 0) return;
-	const std::span<const uint8_t> payload = PayloadOf(datagram.Data());
+	if (header.PacketNumber != 0) return;
+	const std::span<const uint8_t> payload = UnsealedPayloadOf(datagram.Data(), data_type::AUTH);
+	if (payload.empty()) return;
 	switch (static_cast<auth_type>(payload[0])) {
 		case auth_type::HELLO: ReceiveHello(transport, from, payload, connection); break;
-		case auth_type::AUTH: ReceiveAuth(transport, from, datagram, connection); break;
+		case auth_type::AUTH: ReceiveAuth(transport, from, payload, datagram, connection); break;
 		default: break;
 	}
 }
@@ -649,18 +776,18 @@ void server_state::ReceiveHello(transport_type transport, const endpoint& from, 
 	}
 
 	packet_header header;
-	header.DataType = data_type::AUTH;
 	header.Timestamp = NowUs();
 	challenge_payload challenge;
 	challenge.CookieTime = header.Timestamp;
 	challenge.CookieHash = CookieOf(CurrentPeriod, from, challenge.CookieTime);
+	challenge.CookieLifetimeMs = Config.CookieLifetimeMs;
 	std::memcpy(challenge.ServerKey, CurrentPeriod.Exchange.Public.data(), PublicKeySize);
 	std::memcpy(challenge.ServerKeySignature, CurrentPeriod.Signature.data(), KeySignatureSize);
-	Reply(transport, from, connection, header, BytesOf(challenge));
+	Reply(transport, from, connection, header, data_type::AUTH, BytesOf(challenge));
 }
 
-void server_state::ReceiveAuth(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection) {
-	const std::span<const uint8_t> payload = PayloadOf(datagram.Data());
+void server_state::ReceiveAuth(transport_type transport, const endpoint& from, std::span<const uint8_t> payload, message& datagram,
+	tcp_connection* connection) {
 	auth_payload auth;
 	if (!ReadPayload(payload, auth) || payload.size() < sizeof(auth_payload) + PacketTagSize) return;
 	const uint32_t maxMessageSize = auth.MaxMessageSize;
@@ -737,12 +864,11 @@ void server_state::ReceiveSession(transport_type transport, const endpoint& from
 		// The client starts a new handshake. Only sealed packets are answered: two servers cannot keep answering each other.
 		if (header.PacketNumber != 0) {
 			packet_header reply;
-			reply.DataType = data_type::CONTROL;
 			reply.ClientId = header.ClientId;
 			reply.Signature = header.Signature;
 			reply.Timestamp = NowUs();
 			const control_type unknownSession = control_type::UNKNOWN_SESSION;
-			Reply(transport, from, connection, reply, BytesOf(unknownSession));
+			Reply(transport, from, connection, reply, data_type::CONTROL, BytesOf(unknownSession));
 		}
 		if (connection) connection->Close(true);
 		return;
@@ -753,13 +879,9 @@ void server_state::ReceiveSession(transport_type transport, const endpoint& from
 		return;
 	}
 
-	std::scoped_lock lock(entry->Lock);
-	// The worker has not made the session yet: the client cannot have its keys either.
-	if (!entry->Session) return;
-	const uint64_t nowUs = NowUs();
-	const receive_status status = entry->Session->Receive(header, datagram, from, nowUs);
-	// Over TCP the stream is the client's alone: a packet not from it means the connection is broken or not the client's.
-	if (connection && !IsFromPeer(status)) entry->Close(close_reason::PROTOCOL_ERROR, nowUs);
+	// Opened by a worker: decrypting every session's packets here made this thread the server's bottleneck.
+	if (entry->Staged.empty()) Staging.push_back(entry->shared_from_this());
+	entry->Staged.push_back({ header, from, std::move(datagram) });
 }
 
 } // namespace detail
@@ -809,7 +931,7 @@ bool server::Disconnect(uint32_t clientId, close_reason reason) {
 	return true;
 }
 
-bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> data) {
+bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed) {
 	const bool isSendable = type == data_type::AUDIO || type == data_type::VIDEO || type == data_type::RAW || type == data_type::COMMAND;
 	if (!isSendable) return false;
 	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
@@ -819,7 +941,18 @@ bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> da
 	const session_state state = entry->Session->State();
 	if (state != session_state::CONNECTED && state != session_state::MIGRATING) return false;
 	session_link& link = entry->Session->Link();
-	return type == data_type::COMMAND ? link.SendReliable(data, NowUs()) : link.Send(type, data, NowUs());
+	// The handler's answers wait for it to return.
+	isFlushed = isFlushed && !entry->IsCorked;
+	return type == data_type::COMMAND ? link.SendReliable(data, NowUs(), isFlushed) : link.Send(type, data, NowUs(), isFlushed);
+}
+
+bool server::Flush(uint32_t clientId) {
+	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+	if (!entry) return false;
+	std::scoped_lock lock(entry->Lock);
+	if (!entry->Session || entry->Session->State() == session_state::CLOSED) return false;
+	entry->Session->Link().Flush(NowUs());
+	return true;
 }
 
 uint32_t server::RunIo(uint32_t maxWaitMs) {
@@ -850,6 +983,7 @@ server_stats server::Stats() const noexcept {
 	stats.TcpConnections = m_State->ConnectionCount.load(std::memory_order_relaxed);
 	stats.MessagesDropped = m_State->MessagesDropped.load(std::memory_order_relaxed);
 	stats.HandshakesFailed = m_State->HandshakesFailed.load(std::memory_order_relaxed);
+	stats.DatagramsDropped = m_State->DatagramsDropped.load(std::memory_order_relaxed);
 	return stats;
 }
 

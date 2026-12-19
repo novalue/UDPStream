@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 namespace net {
 
@@ -79,7 +80,8 @@ namespace detail {
 session_link::session_link(session_role role, transport_type transport, const session_config& config, message_pool& pool,
 	link_host& host) noexcept
 	: m_Role(role), m_Transport(transport), m_Config(config), m_Pool(pool), m_Host(host),
-	  m_SmoothedRttUs(MsToUs(config.InitialRttMs)), m_RttVariationUs(MsToUs(config.InitialRttMs) / 2) {}
+	  m_SmoothedRttUs(MsToUs(config.InitialRttMs)), m_RttVariationUs(MsToUs(config.InitialRttMs) / 2),
+	  m_LatestRttUs(MsToUs(config.InitialRttMs)) {}
 
 void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::session_keys& keys, uint64_t nowUs) noexcept {
 	m_ClientId = clientId;
@@ -99,7 +101,8 @@ void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::ses
 
 void session_link::Restart(uint64_t nowUs) noexcept {
 	m_LastReceiveUs = nowUs;
-	m_NextHeartbeatUs = nowUs + MsToUs(m_Config.HeartbeatMs);
+	// The client's first heartbeat leaves at once: the server answers it, and the round-trip time is measured from the start.
+	m_NextHeartbeatUs = m_Role == session_role::CLIENT ? nowUs : nowUs + MsToUs(m_Config.HeartbeatMs);
 }
 
 int session_link::ChannelOf(data_type type) noexcept {
@@ -111,59 +114,79 @@ int session_link::ChannelOf(data_type type) noexcept {
 	}
 }
 
-packet_header session_link::MakeHeader(data_type type, uint32_t sequence, uint64_t nowUs) const noexcept {
+// Stale media a TCP send queue may drop.
+static bool IsDroppable(data_type type) noexcept { return type == data_type::AUDIO || type == data_type::VIDEO; }
+
+uint64_t session_link::AppendFrame(const frame& value, uint64_t nowUs) {
+	const uint32_t size = FrameSize(value.Type, value.FragmentCount > 1, value.Data.size());
+	if (m_PendingSize + size > MaxFramesSize) SendPending(nowUs);
+	WriteFrame({ m_Pending.data() + HeaderSize + m_PendingSize, MaxFramesSize - m_PendingSize }, value);
+	if (m_PendingSize == 0) {
+		m_PendingContents = IsDroppable(value.Type) ? packet_contents{ value.Type, value.Sequence } : packet_contents{};
+	}
+	else if (!IsDroppable(value.Type)) {
+		m_PendingContents = {};
+	}
+	m_PendingSize += size;
+	return m_NextPacketNumber;
+}
+
+uint64_t session_link::AppendControl(std::span<const uint8_t> payload, uint64_t nowUs) {
+	frame value;
+	value.Type = data_type::CONTROL;
+	value.Data = payload;
+	return AppendFrame(value, nowUs);
+}
+
+uint64_t session_link::SendPending(uint64_t nowUs, packet_flags flags, datagram_route route) {
 	packet_header header;
-	header.DataType = type;
+	header.Flags = flags;
+	header.PayloadSize = static_cast<uint16_t>(m_PendingSize + PacketTagSize);
 	header.ClientId = m_ClientId;
 	header.Signature = m_Signature;
 	header.Timestamp = nowUs;
-	header.Sequence = sequence;
 	header.Ack = m_Ack;
 	header.AckBits = m_AckBits;
-	return header;
-}
-
-uint64_t session_link::SendPacket(const packet_header& header, std::span<const uint8_t> payload, datagram_route route) {
-	const size_t size = HeaderSize + payload.size() + PacketTagSize;
-	if (size > MaxDatagramSize) return 0;
-
-	std::array<uint8_t, MaxDatagramSize> datagram;
-	packet_header written = header;
-	written.PayloadSize = static_cast<uint16_t>(payload.size() + PacketTagSize);
-	written.PacketNumber = m_NextPacketNumber++;
-	std::memcpy(datagram.data(), &written, HeaderSize);
-	const std::span<uint8_t> text{ datagram.data() + HeaderSize, payload.size() };
-	if (!payload.empty()) std::memcpy(text.data(), payload.data(), payload.size());
+	header.PacketNumber = m_NextPacketNumber++;
+	std::memcpy(m_Pending.data(), &header, HeaderSize);
+	const std::span<uint8_t> text{ m_Pending.data() + HeaderSize, m_PendingSize };
 	crypto::mac tag;
-	crypto::SealPacket(text, tag, m_SendKey, written.PacketNumber, { datagram.data(), HeaderSize });
-	std::memcpy(datagram.data() + HeaderSize + payload.size(), tag.data(), PacketTagSize);
+	crypto::SealPacket(text, tag, m_SendKey, header.PacketNumber, { m_Pending.data(), HeaderSize });
+	std::memcpy(m_Pending.data() + HeaderSize + m_PendingSize, tag.data(), PacketTagSize);
 
+	const size_t size = HeaderSize + header.PayloadSize;
+	const packet_contents contents = m_PendingContents;
+	m_PendingSize = 0;
+	m_PendingContents = {};
 	// Every packet to the peer carries the acknowledgements; one to a candidate address may never reach it.
 	if (route == datagram_route::PEER) m_IsAckPending = false;
 	++m_Stats.DatagramsSent;
 	m_Stats.BytesSent += size;
-	m_Host.SendDatagram(*this, { datagram.data(), size }, route);
-	return written.PacketNumber;
+	m_Host.SendDatagram(*this, { m_Pending.data(), size }, route, contents);
+	return header.PacketNumber;
 }
 
-void session_link::SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs) {
-	const size_t fragmentCount = data.empty() ? 1 : (data.size() + MaxFragmentPayload - 1) / MaxFragmentPayload;
-	packet_header header = MakeHeader(type, sequence, nowUs);
-	header.FragmentCount = static_cast<uint16_t>(fragmentCount);
+uint64_t session_link::SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs) {
+	const size_t fragmentCount = data.size() <= MaxFragmentPayload ? 1 : (data.size() + MaxFragmentPayload - 1) / MaxFragmentPayload;
+	frame value;
+	value.Type = type;
+	value.Sequence = sequence;
+	value.FragmentCount = static_cast<uint16_t>(fragmentCount);
+	uint64_t packetNumber = 0;
 	for (size_t index = 0; index < fragmentCount; ++index) {
 		const size_t offset = index * MaxFragmentPayload;
-		header.FragmentIndex = static_cast<uint16_t>(index);
-		SendPacket(header, data.subspan(offset, (std::min)(data.size() - offset, size_t{ MaxFragmentPayload })));
+		value.FragmentIndex = static_cast<uint16_t>(index);
+		value.Data = data.subspan(offset, (std::min)(data.size() - offset, size_t{ MaxFragmentPayload }));
+		packetNumber = AppendFrame(value, nowUs);
 	}
+	return packetNumber;
 }
 
-uint64_t session_link::SendControl(std::span<const uint8_t> payload, uint64_t nowUs, packet_flags flags, datagram_route route) {
-	packet_header header = MakeHeader(data_type::CONTROL, 0, nowUs);
-	header.Flags = flags;
-	return SendPacket(header, payload, route);
+void session_link::Flush(uint64_t nowUs) {
+	if (m_PendingSize != 0) SendPending(nowUs);
 }
 
-bool session_link::Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs) {
+bool session_link::Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed) {
 	const int channelIndex = ChannelOf(type);
 	if (channelIndex < 0 || data.size() > m_Config.MaxMessageSize) return false;
 
@@ -172,10 +195,11 @@ bool session_link::Send(data_type type, std::span<const uint8_t> data, uint64_t 
 	if (++channel.SendSequence == 0) ++channel.SendSequence;
 	SendFragments(type, channel.SendSequence, data, nowUs);
 	++m_Stats.MessagesSent;
+	if (isFlushed) Flush(nowUs);
 	return true;
 }
 
-bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs) {
+bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed) {
 	if (data.size() > m_Config.MaxReliableMessageSize) return false;
 	if (m_Transport == transport_type::TCP) {
 		// The connection delivers it: nothing to keep, acknowledge or resend.
@@ -183,6 +207,7 @@ bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs) {
 		m_OldestUnacked = m_NextReliableSequence;
 		SendFragments(data_type::COMMAND, sequence, data, nowUs);
 		++m_Stats.MessagesSent;
+		if (isFlushed) Flush(nowUs);
 		return true;
 	}
 	if (ReliableInFlight() >= ReliableWindow) return false;
@@ -196,35 +221,47 @@ bool session_link::SendReliable(std::span<const uint8_t> data, uint64_t nowUs) {
 	reliable_outgoing& slot = m_Outgoing.At(sequence);
 	slot.Data = std::move(copy);
 	slot.FirstSentUs = nowUs;
+	slot.LastSentUs = nowUs;
 	slot.ResendDelayUs = ResendDelayUs();
 	slot.NextResendUs = nowUs + slot.ResendDelayUs;
 	slot.Transmissions = 1;
 	++m_NextReliableSequence;
 
-	SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
+	slot.LastPacketNumber = SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
 	++m_Stats.MessagesSent;
+	if (isFlushed) Flush(nowUs);
 	return true;
 }
 
 void session_link::SendAuth(std::span<const uint8_t> payload, uint64_t nowUs) {
-	SendPacket(MakeHeader(data_type::AUTH, 0, nowUs), payload);
+	// Alone: the client reads the answer before it has a session to take other frames.
+	Flush(nowUs);
+	frame value;
+	value.Type = data_type::AUTH;
+	value.Data = payload;
+	AppendFrame(value, nowUs);
+	SendPending(nowUs);
 }
 
 void session_link::SendDisconnect(close_reason reason, uint64_t nowUs) {
 	disconnect_payload disconnect;
 	disconnect.Reason = reason;
-	SendControl(BytesOf(disconnect), nowUs);
+	AppendControl(BytesOf(disconnect), nowUs);
+	SendPending(nowUs);
 }
 
 void session_link::SendProbe(uint64_t nonce, uint64_t nowUs) {
+	Flush(nowUs);
 	probe_payload probe;
 	probe.Nonce = nonce;
-	SendControl(BytesOf(probe), nowUs, packet_flags::NONE, datagram_route::CANDIDATE);
+	AppendControl(BytesOf(probe), nowUs);
+	SendPending(nowUs, packet_flags::NONE, datagram_route::CANDIDATE);
 }
 
 void session_link::SendEchoRequest(uint64_t nowUs) {
-	const control_type ack = control_type::ACK;
-	m_EchoPacketNumber = SendControl(BytesOf(ack), nowUs, packet_flags::ECHO_REQUEST);
+	// Empty: the reply comes back whole.
+	Flush(nowUs);
+	m_EchoPacketNumber = SendPending(nowUs, packet_flags::ECHO_REQUEST);
 }
 
 void session_link::SendHeartbeat(uint64_t nowUs) {
@@ -238,7 +275,7 @@ void session_link::SendHeartbeat(uint64_t nowUs) {
 		heartbeat.EchoTimestamp = m_EchoTimestamp;
 		heartbeat.EchoHoldUs = static_cast<uint32_t>((std::min)(nowUs - m_EchoReceivedUs, uint64_t{ UINT32_MAX }));
 	}
-	SendControl(BytesOf(heartbeat), nowUs);
+	AppendControl(BytesOf(heartbeat), nowUs);
 	m_NextHeartbeatUs = nowUs + MsToUs(m_Config.HeartbeatMs);
 }
 
@@ -278,6 +315,7 @@ void session_link::ResetPath(uint64_t rttSampleUs, uint64_t nowUs) noexcept {
 }
 
 void session_link::AddRttSample(uint64_t sampleUs) noexcept {
+	m_LatestRttUs = sampleUs;
 	if (!m_HasRttSample) {
 		m_SmoothedRttUs = sampleUs;
 		m_RttVariationUs = sampleUs / 2;
@@ -291,6 +329,12 @@ void session_link::AddRttSample(uint64_t sampleUs) noexcept {
 
 uint64_t session_link::ResendDelayUs() const noexcept {
 	return std::clamp(m_SmoothedRttUs + m_SmoothedRttUs / 2, MinResendDelayUs, MaxResendDelayUs);
+}
+
+// After RFC 8985: a COMMAND sent later was acknowledged, and this one's acknowledgement is later than the round-trip time
+// varies.
+uint64_t session_link::LossDelayUs() const noexcept {
+	return (std::max)(m_SmoothedRttUs, m_LatestRttUs) + (std::max)(2 * m_RttVariationUs, uint64_t{ 1000 });
 }
 
 uint64_t session_link::ReassemblyTimeoutUs() const noexcept {
@@ -315,21 +359,45 @@ void session_link::ProcessAcks(uint32_t ack, uint32_t ackBits, uint64_t nowUs) {
 	// Acknowledges a COMMAND never sent.
 	if (Distance(ack, lastSent) < 0) return;
 
+	const uint64_t ackedPacketNumber = m_AckedPacketNumber;
 	for (uint32_t sequence = m_OldestUnacked; Distance(sequence, ack) >= 0; ++sequence) Acknowledge(sequence, nowUs);
 	for (uint32_t bits = ackBits; bits != 0; bits &= bits - 1) {
 		const uint32_t sequence = ack + 2 + static_cast<uint32_t>(std::countr_zero(bits));
 		if (Distance(m_OldestUnacked, sequence) >= 0 && Distance(sequence, lastSent) >= 0) Acknowledge(sequence, nowUs);
 	}
 	while (m_OldestUnacked != m_NextReliableSequence && m_Outgoing.At(m_OldestUnacked).Transmissions == 0) ++m_OldestUnacked;
+	if (m_AckedPacketNumber != ackedPacketNumber) ResendLost(nowUs);
 }
 
 void session_link::Acknowledge(uint32_t sequence, uint64_t nowUs) {
 	reliable_outgoing& slot = m_Outgoing.At(sequence);
 	if (slot.Transmissions == 0) return;
 	// Karn: a resent COMMAND does not tell which transmission was acknowledged.
-	if (slot.Transmissions == 1 && nowUs >= slot.FirstSentUs) AddRttSample(nowUs - slot.FirstSentUs);
+	if (slot.Transmissions == 1) {
+		if (nowUs >= slot.FirstSentUs) AddRttSample(nowUs - slot.FirstSentUs);
+		m_AckedPacketNumber = (std::max)(m_AckedPacketNumber, slot.LastPacketNumber);
+	}
 	slot.Data.Release();
 	slot.Transmissions = 0;
+}
+
+void session_link::ResendLost(uint64_t nowUs) {
+	const uint64_t lossDelayUs = LossDelayUs();
+	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
+		reliable_outgoing& slot = m_Outgoing.At(sequence);
+		if (slot.Transmissions == 0 || slot.LastPacketNumber >= m_AckedPacketNumber || nowUs < slot.LastSentUs + lossDelayUs) continue;
+		// Not a timeout: the path still delivers, the resend delay is kept.
+		Resend(sequence, slot, nowUs);
+		slot.NextResendUs = nowUs + slot.ResendDelayUs;
+		++m_Stats.FastResends;
+	}
+}
+
+void session_link::Resend(uint32_t sequence, reliable_outgoing& slot, uint64_t nowUs) {
+	slot.LastPacketNumber = SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
+	slot.LastSentUs = nowUs;
+	if (slot.Transmissions < UINT16_MAX) ++slot.Transmissions;
+	++m_Stats.Resends;
 }
 
 bool session_link::IsNewPacket(uint64_t packetNumber) const noexcept {
@@ -384,17 +452,17 @@ receive_status session_link::ReceiveEchoReply(const packet_header& header, std::
 	return receive_status::IGNORED;
 }
 
-receive_status session_link::Receive(const packet_header& header, message& datagram, uint64_t nowUs) {
+receive_status session_link::Receive(const packet_header& header, message& datagram, uint64_t nowUs, unseal_result unsealed) {
 	if (datagram.Size() != HeaderSize + header.PayloadSize || datagram.Size() > MaxDatagramSize) return receive_status::MALFORMED;
 	if (header.ClientId != m_ClientId || !IsKnownSignature(header.Signature, nowUs)) return receive_status::BAD_SIGNATURE;
 
 	const std::span<uint8_t> bytes = datagram.Data();
 	const uint64_t datagramSize = bytes.size();
 	// Not sealed: the server has no key for a session it does not know. Its header repeats one of our Signatures.
-	const bool isUnknownSession = m_Role == session_role::CLIENT && header.DataType == data_type::CONTROL
-		&& header.PayloadSize == 1 && bytes[HeaderSize] == static_cast<uint8_t>(control_type::UNKNOWN_SESSION)
-		&& header.Flags == packet_flags::NONE && header.PacketNumber == 0;
-	if (isUnknownSession) return receive_status::UNKNOWN_SESSION;
+	if (m_Role == session_role::CLIENT && header.PacketNumber == 0 && header.Flags == packet_flags::NONE) {
+		const std::span<const uint8_t> control = UnsealedPayloadOf(bytes, data_type::CONTROL);
+		if (control.size() == 1 && control[0] == static_cast<uint8_t>(control_type::UNKNOWN_SESSION)) return receive_status::UNKNOWN_SESSION;
+	}
 	// Number 0 marks a packet that is not sealed.
 	if (header.PacketNumber == 0 || header.PayloadSize < PacketTagSize) return receive_status::BAD_MAC;
 
@@ -412,7 +480,10 @@ receive_status session_link::Receive(const packet_header& header, message& datag
 	std::array<uint8_t, MaxDatagramSize> reply;
 	const bool isEchoRequest = HasFlag(header.Flags, packet_flags::ECHO_REQUEST);
 	if (isEchoRequest) std::memcpy(reply.data(), bytes.data(), bytes.size());
-	if (!crypto::OpenPacket(text, tag, m_ReceiveKey, header.PacketNumber, bytes.first(HeaderSize))) return receive_status::BAD_MAC;
+	if (unsealed == unseal_result::BAD_MAC) return receive_status::BAD_MAC;
+	if (unsealed != unseal_result::OPENED && !crypto::OpenPacket(text, tag, m_ReceiveKey, header.PacketNumber, bytes.first(HeaderSize))) {
+		return receive_status::BAD_MAC;
+	}
 	MarkPacket(header.PacketNumber);
 
 	// Server: the client switched to the proposed Signature.
@@ -429,30 +500,66 @@ receive_status session_link::Receive(const packet_header& header, message& datag
 		reply[offsetof(packet_header, Flags)] = static_cast<uint8_t>(packet_flags::ECHO_REPLY);
 		++m_Stats.DatagramsSent;
 		m_Stats.BytesSent += datagramSize;
-		m_Host.SendDatagram(*this, { reply.data(), static_cast<size_t>(datagramSize) }, datagram_route::PEER);
+		m_Host.SendDatagram(*this, { reply.data(), static_cast<size_t>(datagramSize) }, datagram_route::PEER, {});
 	}
 
-	// From here on, the datagram is the opened header and payload, without the tag.
-	packet_header opened = header;
-	opened.PayloadSize = static_cast<uint16_t>(textSize);
+	// From here on, the datagram is the opened header and frames, without the tag.
 	datagram.SetData(0, HeaderSize + textSize);
+	ProcessAcks(header.Ack, header.AckBits, nowUs);
+	return ReceiveFrames(header, datagram, nowUs);
+}
 
-	ProcessAcks(opened.Ack, opened.AckBits, nowUs);
-
-	switch (opened.DataType) {
-		case data_type::CONTROL: return ReceiveControl(opened, text, nowUs);
-		case data_type::COMMAND: return ReceiveReliable(opened, datagram, nowUs);
-		case data_type::AUDIO:
-		case data_type::VIDEO:
-		case data_type::RAW: return ReceiveUnreliable(opened, datagram, nowUs);
-		// Handshake answers resent after the session opened.
-		case data_type::AUTH: return receive_status::IGNORED;
-		default: return receive_status::MALFORMED;
+// The rank of a frame's status in its packet's.
+static int RankOf(receive_status status) noexcept {
+	switch (status) {
+		case receive_status::ACCEPTED: return 0;
+		case receive_status::IGNORED: return 1;
+		case receive_status::PROBE_ACKED: return 3;
+		default: return 2;
 	}
 }
 
+receive_status session_link::ReceiveFrames(const packet_header& header, message& datagram, uint64_t nowUs) {
+	// Read from this view: the last frame may move the datagram.
+	const std::span<const uint8_t> frames = std::as_const(datagram).Data().subspan(HeaderSize);
+	receive_status result = receive_status::ACCEPTED;
+	uint32_t offset = 0;
+	while (offset < frames.size()) {
+		frame value;
+		if (!ReadFrame(frames, offset, value)) return receive_status::MALFORMED;
+		const bool isLast = offset == frames.size();
+		receive_status status;
+		switch (value.Type) {
+			case data_type::CONTROL: status = ReceiveControl(header, value.Data, nowUs); break;
+			case data_type::COMMAND: status = ReceiveReliable(header, value, datagram, isLast); break;
+			case data_type::AUDIO:
+			case data_type::VIDEO:
+			case data_type::RAW: status = ReceiveUnreliable(header, value, datagram, isLast, nowUs); break;
+			// Handshake answers resent after the session opened.
+			default: status = receive_status::IGNORED; break;
+		}
+		if (status == receive_status::MALFORMED || status == receive_status::DISCONNECTED) return status;
+		if (RankOf(status) > RankOf(result)) result = status;
+	}
+	return result;
+}
+
+unseal_result session_link::Unseal(const packet_header& header, message& datagram) const noexcept {
+	// What Receive drops before opening, or opens otherwise, it gets sealed.
+	if (datagram.Size() != HeaderSize + header.PayloadSize || datagram.Size() > MaxDatagramSize) return unseal_result::SEALED;
+	if (header.PacketNumber == 0 || header.PayloadSize < PacketTagSize) return unseal_result::SEALED;
+	if (HasFlag(header.Flags, packet_flags::ECHO_REQUEST) || HasFlag(header.Flags, packet_flags::ECHO_REPLY)) return unseal_result::SEALED;
+
+	const std::span<uint8_t> bytes = datagram.Data();
+	const uint32_t textSize = header.PayloadSize - PacketTagSize;
+	crypto::mac tag;
+	std::memcpy(tag.data(), bytes.data() + HeaderSize + textSize, PacketTagSize);
+	const bool isOpened = crypto::OpenPacket(bytes.subspan(HeaderSize, textSize), tag, m_ReceiveKey, header.PacketNumber, bytes.first(HeaderSize));
+	return isOpened ? unseal_result::OPENED : unseal_result::BAD_MAC;
+}
+
 receive_status session_link::ReceiveControl(const packet_header& header, std::span<const uint8_t> payload, uint64_t nowUs) {
-	if (payload.empty() || header.FragmentCount != 1) return receive_status::MALFORMED;
+	if (payload.empty()) return receive_status::MALFORMED;
 
 	switch (static_cast<control_type>(payload[0])) {
 		case control_type::HEARTBEAT: {
@@ -474,6 +581,8 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 			if (m_Role == session_role::CLIENT && nextSignature != 0 && nextSignature != m_Signature && nextSignature != m_PreviousSignature) {
 				RollSignature(nextSignature, nowUs);
 			}
+			// The peer has no round-trip time yet: answered now, not a period later. The answer echoes, so is not answered.
+			if (echoTimestamp == 0) SendHeartbeat(nowUs);
 			return receive_status::ACCEPTED;
 		}
 		case control_type::DISCONNECT: {
@@ -487,7 +596,7 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 			probe_payload probe;
 			if (!ReadPayload(payload, probe)) return receive_status::MALFORMED;
 			probe.Type = control_type::PROBE_ACK;
-			SendControl(BytesOf(probe), nowUs);
+			AppendControl(BytesOf(probe), nowUs);
 			return receive_status::ACCEPTED;
 		}
 		case control_type::PROBE_ACK: {
@@ -500,8 +609,6 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 		// Handled before opening: a sealed one is not what the server sends.
 		case control_type::UNKNOWN_SESSION:
 			return receive_status::IGNORED;
-		case control_type::ACK:
-			return receive_status::ACCEPTED;
 		default:
 			return receive_status::MALFORMED;
 	}
@@ -544,11 +651,22 @@ bool session_link::WasSeen(const unreliable_channel& channel, uint32_t sequence)
 	return ((channel.Seen >> behind) & 1) != 0;
 }
 
-void session_link::Stamp(message& received, const packet_header& header) const noexcept {
+void session_link::Stamp(message& received, const packet_header& header, const frame& value) const noexcept {
 	received.Info.ClientId = m_ClientId;
-	received.Info.Type = header.DataType;
-	received.Info.Sequence = header.Sequence;
+	received.Info.Type = value.Type;
+	received.Info.Sequence = value.Sequence;
 	received.Info.SenderTimestamp = header.Timestamp;
+}
+
+message session_link::TakeFrame(const frame& value, message& datagram, bool isLast) {
+	const uint32_t size = static_cast<uint32_t>(value.Data.size());
+	if (isLast) {
+		datagram.SetData(static_cast<uint32_t>(value.Data.data() - datagram.Buffer().data()), size);
+		return std::move(datagram);
+	}
+	message copy = m_Pool.Acquire(size);
+	if (copy && size != 0) std::memcpy(copy.Data().data(), value.Data.data(), size);
+	return copy;
 }
 
 void session_link::Deliver(message& received) {
@@ -556,22 +674,23 @@ void session_link::Deliver(message& received) {
 	m_Host.DeliverMessage(*this, received);
 }
 
-receive_status session_link::ReceiveUnreliable(const packet_header& header, message& datagram, uint64_t nowUs) {
-	unreliable_channel& channel = m_Unreliable[static_cast<size_t>(ChannelOf(header.DataType))];
-	const uint32_t sequence = header.Sequence;
+receive_status session_link::ReceiveUnreliable(const packet_header& header, const frame& value, message& datagram, bool isLast,
+	uint64_t nowUs) {
+	unreliable_channel& channel = m_Unreliable[static_cast<size_t>(ChannelOf(value.Type))];
+	const uint32_t sequence = value.Sequence;
 	if (sequence == 0) return receive_status::MALFORMED;
 	if (WasSeen(channel, sequence)) {
 		++m_Stats.DuplicatesDropped;
 		return receive_status::IGNORED;
 	}
 
-	// One fragment: delivered in place, without a copy.
-	if (header.FragmentCount == 1) {
-		if (header.PayloadSize > m_Config.MaxMessageSize) return receive_status::TOO_LARGE;
+	if (value.FragmentCount == 1) {
+		if (value.Data.size() > m_Config.MaxMessageSize) return receive_status::TOO_LARGE;
+		message received = TakeFrame(value, datagram, isLast);
+		if (!received) return receive_status::NO_MEMORY;
 		MarkSeen(channel, sequence);
-		datagram.SetData(HeaderSize, header.PayloadSize);
-		Stamp(datagram, header);
-		Deliver(datagram);
+		Stamp(received, header, value);
+		Deliver(received);
 		return receive_status::ACCEPTED;
 	}
 
@@ -599,18 +718,18 @@ receive_status session_link::ReceiveUnreliable(const packet_header& header, mess
 			assembly->Clear();
 		}
 
-		const fragment_assembly::result started = assembly->Begin(m_Pool, sequence, header.FragmentCount, m_Config.MaxMessageSize, nowUs + ReassemblyTimeoutUs());
+		const fragment_assembly::result started = assembly->Begin(m_Pool, sequence, value.FragmentCount, m_Config.MaxMessageSize, nowUs + ReassemblyTimeoutUs());
 		if (started != fragment_assembly::result::ADDED) {
 			// Its other fragments are dropped as already seen.
 			MarkSeen(channel, sequence);
 			return StatusOf(started);
 		}
 	}
-	else if (assembly->FragmentCount != header.FragmentCount) {
+	else if (assembly->FragmentCount != value.FragmentCount) {
 		return receive_status::MALFORMED;
 	}
 
-	const fragment_assembly::result added = assembly->Add(header.FragmentIndex, datagram.Data().subspan(HeaderSize));
+	const fragment_assembly::result added = assembly->Add(value.FragmentIndex, value.Data);
 	switch (added) {
 		case fragment_assembly::result::ADDED:
 			return receive_status::ACCEPTED;
@@ -621,7 +740,7 @@ receive_status session_link::ReceiveUnreliable(const packet_header& header, mess
 			MarkSeen(channel, sequence);
 			message received = std::move(assembly->Data);
 			assembly->Clear();
-			Stamp(received, header);
+			Stamp(received, header, value);
 			Deliver(received);
 			return receive_status::ACCEPTED;
 		}
@@ -633,8 +752,8 @@ receive_status session_link::ReceiveUnreliable(const packet_header& header, mess
 	}
 }
 
-receive_status session_link::ReceiveReliable(const packet_header& header, message& datagram, uint64_t) {
-	const uint32_t sequence = header.Sequence;
+receive_status session_link::ReceiveReliable(const packet_header& header, const frame& value, message& datagram, bool isLast) {
+	const uint32_t sequence = value.Sequence;
 	const int32_t ahead = Distance(m_Ack, sequence);
 	// Sent once, in order: any other COMMAND was copied, or the one before it was removed from the connection.
 	if (m_Transport == transport_type::TCP && ahead != 1) return receive_status::MALFORMED;
@@ -646,7 +765,7 @@ receive_status session_link::ReceiveReliable(const packet_header& header, messag
 	}
 	// The sender never has more than ReliableWindow COMMANDs in flight.
 	if (ahead > static_cast<int32_t>(ReliableWindow)) return receive_status::MALFORMED;
-	if (header.FragmentCount > MaxReliableFragments) return receive_status::TOO_LARGE;
+	if (value.FragmentCount > MaxReliableFragments) return receive_status::TOO_LARGE;
 
 	m_Incoming.Reserve(m_Ack + 1, static_cast<uint32_t>(ahead));
 	reliable_incoming& slot = m_Incoming.At(sequence);
@@ -655,20 +774,20 @@ receive_status session_link::ReceiveReliable(const packet_header& header, messag
 		++m_Stats.DuplicatesDropped;
 		return receive_status::IGNORED;
 	}
-	if (slot.Assembly.IsActive() && slot.Assembly.FragmentCount != header.FragmentCount) return receive_status::MALFORMED;
+	if (slot.Assembly.IsActive() && slot.Assembly.FragmentCount != value.FragmentCount) return receive_status::MALFORMED;
 
-	if (header.FragmentCount == 1) {
-		// Kept in place, without a copy, until the COMMANDs before it arrive.
-		if (header.PayloadSize > m_Config.MaxReliableMessageSize) return receive_status::TOO_LARGE;
-		datagram.SetData(HeaderSize, header.PayloadSize);
-		slot.Assembly.Data = std::move(datagram);
+	if (value.FragmentCount == 1) {
+		if (value.Data.size() > m_Config.MaxReliableMessageSize) return receive_status::TOO_LARGE;
+		// Kept until the COMMANDs before it arrive. Not acknowledged when the pool is full: the sender resends it.
+		slot.Assembly.Data = TakeFrame(value, datagram, isLast);
+		if (!slot.Assembly.Data) return receive_status::NO_MEMORY;
 	}
 	else {
 		if (!slot.Assembly.IsActive()) {
-			const fragment_assembly::result started = slot.Assembly.Begin(m_Pool, sequence, header.FragmentCount, m_Config.MaxReliableMessageSize, 0);
+			const fragment_assembly::result started = slot.Assembly.Begin(m_Pool, sequence, value.FragmentCount, m_Config.MaxReliableMessageSize, 0);
 			if (started != fragment_assembly::result::ADDED) return StatusOf(started);
 		}
-		const fragment_assembly::result added = slot.Assembly.Add(header.FragmentIndex, datagram.Data().subspan(HeaderSize));
+		const fragment_assembly::result added = slot.Assembly.Add(value.FragmentIndex, value.Data);
 		if (added == fragment_assembly::result::DUPLICATE) {
 			++m_Stats.DuplicatesDropped;
 			return receive_status::IGNORED;
@@ -682,7 +801,7 @@ receive_status session_link::ReceiveReliable(const packet_header& header, messag
 	}
 
 	slot.IsComplete = true;
-	Stamp(slot.Assembly.Data, header);
+	Stamp(slot.Assembly.Data, header, value);
 	if (m_Transport == transport_type::UDP) m_IsAckPending = true;
 	UpdateAckBits();
 	DeliverReliableInOrder();
@@ -727,29 +846,29 @@ void session_link::Tick(uint64_t nowUs) {
 		}
 	}
 
+	ResendLost(nowUs);
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
 		if (slot.Transmissions == 0 || nowUs < slot.NextResendUs) continue;
-		SendFragments(data_type::COMMAND, sequence, slot.Data.Data(), nowUs);
-		if (slot.Transmissions < UINT16_MAX) ++slot.Transmissions;
+		Resend(sequence, slot, nowUs);
 		slot.ResendDelayUs = (std::min)(slot.ResendDelayUs * 2, MaxResendDelayUs);
 		slot.NextResendUs = nowUs + slot.ResendDelayUs;
-		++m_Stats.Resends;
 	}
 
 	if (nowUs >= m_NextHeartbeatUs) SendHeartbeat(nowUs);
-	if (m_IsAckPending) {
-		const control_type ack = control_type::ACK;
-		SendControl(BytesOf(ack), nowUs);
-	}
+	FlushAck(nowUs);
 	if (m_PreviousSignature != 0 && nowUs >= m_PreviousSignatureExpiryUs) m_PreviousSignature = 0;
+}
+
+void session_link::FlushAck(uint64_t nowUs) {
+	if (m_PendingSize != 0 || m_IsAckPending) SendPending(nowUs);
 }
 
 // ====================================================================================================================
 // server_session
 
 // The amplification limit is checked before each PROBE.
-static constexpr uint64_t ProbeDatagramSize = HeaderSize + sizeof(probe_payload) + PacketTagSize;
+static constexpr uint64_t ProbeDatagramSize = HeaderSize + FrameHeaderSize + sizeof(probe_payload) + PacketTagSize;
 
 std::unique_ptr<session_definition> server_session::MakeDefinition(const session_config& config) {
 	using guard_state = session_definition::GUARD_STATE_E;
@@ -991,12 +1110,12 @@ void server_session::RepeatAuth(uint64_t nowUs) {
 	m_Fsm.Invoke(session_event::AUTH_REPEATED, { close_reason::NONE, nowUs });
 }
 
-receive_status server_session::Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs) {
-	// Before the ACCEPT the client has no session to send messages with; it may only tell it left.
+receive_status server_session::Receive(const packet_header& header, message& datagram, const endpoint& from, uint64_t nowUs,
+	unseal_result unsealed) {
+	// Before the ACCEPT the client has no session to send messages with (DeliverMessage drops them); it may only tell it left.
 	if (m_State == session_state::AUTHENTICATING) {
-		if (header.DataType != data_type::CONTROL) return receive_status::IGNORED;
 		const uint32_t datagramSize = datagram.Size();
-		const receive_status status = m_Link.Receive(header, datagram, nowUs);
+		const receive_status status = m_Link.Receive(header, datagram, nowUs, unsealed);
 		if (status == receive_status::DISCONNECTED) {
 			m_Fsm.Invoke(session_event::PEER_DISCONNECTED, { m_Link.PeerCloseReason(), nowUs, from, datagramSize, header.Timestamp });
 		}
@@ -1005,7 +1124,7 @@ receive_status server_session::Receive(const packet_header& header, message& dat
 	if (m_State != session_state::CONNECTED && m_State != session_state::MIGRATING) return receive_status::IGNORED;
 	// The link may deliver the datagram in place, moving it.
 	const uint32_t datagramSize = datagram.Size();
-	const receive_status status = m_Link.Receive(header, datagram, nowUs);
+	const receive_status status = m_Link.Receive(header, datagram, nowUs, unsealed);
 	if (!IsFromPeer(status)) return status;
 
 	const session_event_info info{ m_Link.PeerCloseReason(), nowUs, from, datagramSize, header.Timestamp };
@@ -1034,17 +1153,18 @@ void server_session::Tick(uint64_t nowUs) {
 	m_Fsm.CyclicRoutine({ close_reason::NONE, nowUs });
 }
 
-void server_session::SendDatagram(session_link&, std::span<const uint8_t> datagram, datagram_route route) {
+void server_session::SendDatagram(session_link&, std::span<const uint8_t> datagram, datagram_route route, packet_contents contents) {
 	if (route == datagram_route::PEER) {
-		m_Host.SendDatagram(*this, m_Address, datagram);
+		m_Host.SendDatagram(*this, m_Address, datagram, contents);
 		return;
 	}
 	if (!m_Candidate.IsValid()) return;
 	m_CandidateBytesSent += datagram.size();
-	m_Host.SendDatagram(*this, m_Candidate, datagram);
+	m_Host.SendDatagram(*this, m_Candidate, datagram, contents);
 }
 
 void server_session::DeliverMessage(session_link&, message& received) {
+	if (m_State == session_state::AUTHENTICATING) return;
 	m_Host.DeliverMessage(*this, received);
 }
 

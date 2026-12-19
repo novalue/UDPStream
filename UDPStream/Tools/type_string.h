@@ -25,6 +25,7 @@
 //       }
 //   };
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -33,6 +34,32 @@
 #include <compare>
 #include <string_view>
 #include <type_traits>
+
+#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+#include <emmintrin.h>
+#define NV_STRING_SSE2 1
+#endif
+
+// The 1 to 16 byte compares read a whole block past a text's end when that can't fault; sanitizers would report it, so
+// sanitized builds keep the exact loads.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define NV_STRING_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define NV_STRING_SANITIZED 1
+#endif
+#endif
+#if defined(NV_STRING_SSE2) && !defined(NV_STRING_SANITIZED)
+#define NV_STRING_BLOCK_OVERRUN 1
+// The exact paths stay out of line, so the one-block path is all that's inlined at a call.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NV_STRING_EXACT_PATH __declspec(noinline)
+#else
+#define NV_STRING_EXACT_PATH __attribute__((noinline))
+#endif
+#else
+#define NV_STRING_EXACT_PATH
+#endif
 
 #ifdef Assert
 #define NV_STRING_ASSERT(Expression) do { Assert(Expression); } while (0)
@@ -246,6 +273,10 @@ public:
 	friend std::strong_ordering operator<=>(const string& left, std::string_view right) noexcept { return left.View() <=> right; }
 
 	// ------------------------------------------------------------------ queries
+	// Negative, 0 or positive as this string orders before, equal to or after other. Insensitive compares ASCII letters only.
+	int Compare(std::string_view other, CaseSensitivity sensitivity = CaseSensitivity::Sensitive) const noexcept;
+	// Compare(other, sensitivity) == 0, false at once when the sizes differ.
+	bool Equals(std::string_view other, CaseSensitivity sensitivity = CaseSensitivity::Sensitive) const noexcept;
 	bool StartsWith(std::string_view prefix, CaseSensitivity sensitivity = CaseSensitivity::Sensitive) const;
 	bool EndsWith(std::string_view suffix, CaseSensitivity sensitivity = CaseSensitivity::Sensitive) const;
 
@@ -282,7 +313,9 @@ public:
 	// ------------------------------------------------------------------ conversions
 	// Converts any printable value (numbers, text, pointers, types with a Formatter) to a string.
 	template <class Value>
-	static string From(const Value& value, const FormatOptions& options = {});
+	static string From(const Value& value, const FormatOptions& options);
+	template <class Value>
+	static string From(const Value& value);
 
 	// Parses an integer or floating-point number; leading whitespace and a leading '+' are accepted.
 	// 'consumedLength' receives how many characters of 'text' were read. 'result' is unchanged on failure.
@@ -382,15 +415,290 @@ namespace string_internal {
 	constexpr bool IsWhitespace(char character) { return static_cast<unsigned char>(character) <= ' '; }
 
 	constexpr char ToLowerAscii(char character) {
-		return (character >= 'A' && character <= 'Z') ? static_cast<char>(character + ('a' - 'A')) : character;
+		return static_cast<char>(character | ((static_cast<unsigned char>(character - 'A') < 26u) << 5));
 	}
 
-	constexpr bool EqualsIgnoringCase(std::string_view left, std::string_view right) {
-		if (left.size() != right.size()) return false;
-		for (std::size_t index = 0; index < left.size(); ++index) {
-			if (ToLowerAscii(left[index]) != ToLowerAscii(right[index])) return false;
+	// Lowers the ASCII letters of 8 bytes at once: a byte is upper case when its low 7 bits are in 'A'..'Z' and its top bit is
+	// clear. The additions cannot carry between bytes, as each adds at most 0x3F to at most 0x7F.
+	constexpr uint64_t ToLowerAscii8(uint64_t word) {
+		constexpr uint64_t Ones = 0x0101010101010101ull;
+		constexpr uint64_t TopBits = 0x8080808080808080ull;
+		const uint64_t lowBits = word & ~TopBits;
+		const uint64_t atLeastA = lowBits + (0x80 - 'A') * Ones;
+		const uint64_t aboveZ = lowBits + (0x80 - 'Z' - 1) * Ones;
+		const uint64_t isUpper = atLeastA & ~aboveZ & ~word & TopBits;
+		return word | (isUpper >> 2);
+	}
+
+	template <class WORD_T>
+	inline WORD_T LoadWord(const char* source) noexcept {
+		WORD_T word;
+		std::memcpy(&word, source, sizeof(word));
+		return word;
+	}
+
+	// Two words holding bytes in memory order: the index of the first byte that differs once lowered, 8 when none.
+	inline std::size_t MismatchIgnoringCase(uint64_t left, uint64_t right) noexcept {
+		const uint64_t difference = ToLowerAscii8(left) ^ ToLowerAscii8(right);
+		if (difference == 0) return 8;
+		if constexpr (std::endian::native == std::endian::little) return static_cast<std::size_t>(std::countr_zero(difference)) / 8;
+		else return static_cast<std::size_t>(std::countl_zero(difference)) / 8;
+	}
+
+	// The first 4 bytes and the last 4 of 4 to 8, overlapping, as one word in memory order.
+	inline uint64_t LoadEnds4(const char* text, std::size_t size) noexcept {
+		const uint64_t first = LoadWord<uint32_t>(text);
+		const uint64_t last = LoadWord<uint32_t>(text + size - 4);
+		if constexpr (std::endian::native == std::endian::little) return first | last << 32;
+		else return first << 32 | last;
+	}
+
+#ifdef NV_STRING_SSE2
+	// A bit per byte of 16, set where they are equal once lowered. Signed compares: bytes from 0x80 are negative, below 'A',
+	// so never lowered.
+	inline uint32_t EqualMaskIgnoringCase(__m128i left, __m128i right) noexcept {
+		const __m128i beforeA = _mm_set1_epi8('A' - 1);
+		const __m128i afterZ = _mm_set1_epi8('Z' + 1);
+		const __m128i caseBit = _mm_set1_epi8(0x20);
+		const auto lower = [&](__m128i block) {
+			const __m128i isUpper = _mm_and_si128(_mm_cmpgt_epi8(block, beforeA), _mm_cmplt_epi8(block, afterZ));
+			return _mm_or_si128(block, _mm_and_si128(isUpper, caseBit));
+		};
+		return static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(lower(left), lower(right))));
+	}
+
+	// The index of the first of 16 bytes that differ once lowered, 16 when none.
+	inline std::size_t MismatchIgnoringCase(__m128i left, __m128i right) noexcept {
+		const uint32_t equalMask = EqualMaskIgnoringCase(left, right);
+		return equalMask == 0xFFFF ? 16 : static_cast<std::size_t>(std::countr_zero(~equalMask));
+	}
+
+	inline __m128i LoadBlock(const char* source) noexcept { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(source)); }
+
+	// Whether 16 bytes from each of two texts stay in the 4 KiB page of the text's first byte. Pages are the protection unit,
+	// so reading past a text's end there can't fault; the text must hold at least one byte for its first page to be readable.
+	inline bool IsBlockWithinPage(const char* left, const char* right) noexcept {
+		return ((reinterpret_cast<uintptr_t>(left) | reinterpret_cast<uintptr_t>(right)) & 4095) <= 4096 - 16;
+	}
+
+	// 16 bytes from a text that may be shorter, checked by IsBlockWithinPage; the caller masks the bytes past its end. The
+	// empty asm hides from the optimizer which object the pointer came from.
+	inline __m128i LoadBlockOverrun(const char* source) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+		__asm__("" : "+r"(source));
+#endif
+		return _mm_loadu_si128(reinterpret_cast<const __m128i*>(source));
+	}
+
+	// A bit per byte of the first size, 1 to 16, set where they differ.
+	inline uint32_t ByteMask(std::size_t size) noexcept { return (1u << size) - 1; }
+
+	// The first 8 bytes and the last 8 of 8 to 16, overlapping, as one block.
+	inline __m128i LoadEnds8(const char* text, std::size_t size) noexcept {
+		return _mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(text)),
+			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(text + size - 8)));
+	}
+#endif
+
+	// The index of the first byte that differs once ASCII letters are lowered, size when none. Never reads past size: a
+	// last block overlaps the one before, and short texts load their two ends, overlapping, into one block or word.
+	NV_STRING_EXACT_PATH inline std::size_t MismatchIgnoringCaseExact(const char* left, const char* right, std::size_t size) noexcept {
+#ifdef NV_STRING_SSE2
+		if (size >= 16) {
+			std::size_t index = 0;
+			for (; index + 16 <= size; index += 16) {
+				const std::size_t mismatch = MismatchIgnoringCase(LoadBlock(left + index), LoadBlock(right + index));
+				if (mismatch != 16) return index + mismatch;
+			}
+			if (index == size) return size;
+			index = size - 16;
+			const std::size_t mismatch = MismatchIgnoringCase(LoadBlock(left + index), LoadBlock(right + index));
+			return mismatch != 16 ? index + mismatch : size;
 		}
-		return true;
+		if (size >= 8) {
+			const std::size_t mismatch = MismatchIgnoringCase(LoadEnds8(left, size), LoadEnds8(right, size));
+			return mismatch == 16 ? size : mismatch < 8 ? mismatch : size - 16 + mismatch;
+		}
+#else
+		if (size >= 8) {
+			std::size_t index = 0;
+			for (; index + 8 <= size; index += 8) {
+				const std::size_t mismatch = MismatchIgnoringCase(LoadWord<uint64_t>(left + index), LoadWord<uint64_t>(right + index));
+				if (mismatch != 8) return index + mismatch;
+			}
+			if (index == size) return size;
+			index = size - 8;
+			const std::size_t mismatch = MismatchIgnoringCase(LoadWord<uint64_t>(left + index), LoadWord<uint64_t>(right + index));
+			return mismatch != 8 ? index + mismatch : size;
+		}
+#endif
+		if (size >= 4) {
+			const std::size_t mismatch = MismatchIgnoringCase(LoadEnds4(left, size), LoadEnds4(right, size));
+			return mismatch == 8 ? size : mismatch < 4 ? mismatch : size - 8 + mismatch;
+		}
+		for (std::size_t index = 0; index < size; ++index) {
+			if (ToLowerAscii(left[index]) != ToLowerAscii(right[index])) return index;
+		}
+		return size;
+	}
+
+	// As MismatchIgnoringCaseExact; 1 to 16 bytes inside a page are one masked block.
+	inline std::size_t MismatchIgnoringCase(const char* left, const char* right, std::size_t size) noexcept {
+#ifdef NV_STRING_BLOCK_OVERRUN
+		if (size - 1 < 16 && IsBlockWithinPage(left, right)) {
+			const uint32_t different = ~EqualMaskIgnoringCase(LoadBlockOverrun(left), LoadBlockOverrun(right)) & ByteMask(size);
+			return different == 0 ? size : static_cast<std::size_t>(std::countr_zero(different));
+		}
+#endif
+		return MismatchIgnoringCaseExact(left, right, size);
+	}
+
+	inline bool EqualsIgnoringCase(std::string_view left, std::string_view right) noexcept {
+		return left.size() == right.size() && MismatchIgnoringCase(left.data(), right.data(), left.size()) == left.size();
+	}
+
+	inline int CompareIgnoringCase(std::string_view left, std::string_view right) noexcept {
+		const std::size_t commonSize = left.size() < right.size() ? left.size() : right.size();
+		const std::size_t index = MismatchIgnoringCase(left.data(), right.data(), commonSize);
+		if (index < commonSize) {
+			const unsigned char leftCharacter = static_cast<unsigned char>(ToLowerAscii(left[index]));
+			const unsigned char rightCharacter = static_cast<unsigned char>(ToLowerAscii(right[index]));
+			return leftCharacter < rightCharacter ? -1 : 1;
+		}
+		return left.size() == right.size() ? 0 : left.size() < right.size() ? -1 : 1;
+	}
+
+	inline uint32_t ByteSwap(uint32_t value) noexcept {
+#ifdef _MSC_VER
+		return _byteswap_ulong(value);
+#else
+		return __builtin_bswap32(value);
+#endif
+	}
+
+	inline uint64_t ByteSwap(uint64_t value) noexcept {
+#ifdef _MSC_VER
+		return _byteswap_uint64(value);
+#else
+		return __builtin_bswap64(value);
+#endif
+	}
+
+	// A word whose numeric order is the order of its bytes in memory: big-endian.
+	template <class WORD_T>
+	inline WORD_T LoadOrdered(const char* source) noexcept {
+		const WORD_T word = LoadWord<WORD_T>(source);
+		if constexpr (std::endian::native == std::endian::little) return ByteSwap(word);
+		else return word;
+	}
+
+	template <class WORD_T>
+	constexpr int OrderOf(WORD_T left, WORD_T right) noexcept { return (left > right) - (left < right); }
+
+	// memcmp's sign for up to 16 bytes, with no call and no loop: the two ends are loaded, overlapping, as big-endian words,
+	// so comparing numbers compares bytes. Where the first word ties, the overlap ties too and the last word decides.
+	inline int CompareShort(const char* left, const char* right, std::size_t size) noexcept {
+		if (size >= 8) {
+			const uint64_t leftFirst = LoadOrdered<uint64_t>(left);
+			const uint64_t rightFirst = LoadOrdered<uint64_t>(right);
+			if (leftFirst != rightFirst) return leftFirst < rightFirst ? -1 : 1;
+			return OrderOf(LoadOrdered<uint64_t>(left + size - 8), LoadOrdered<uint64_t>(right + size - 8));
+		}
+		if (size >= 4) {
+			const auto key = [size](const char* text) {
+				return uint64_t{ LoadOrdered<uint32_t>(text) } << 32 | LoadOrdered<uint32_t>(text + size - 4);
+			};
+			return OrderOf(key(left), key(right));
+		}
+		if (size == 0) return 0;
+		// Bytes 0, size / 2 and size - 1: 0 0 0, 0 1 1 or 0 1 2.
+		const auto key = [size](const char* text) {
+			return uint32_t{ static_cast<unsigned char>(text[0]) } << 16 | uint32_t{ static_cast<unsigned char>(text[size / 2]) } << 8
+				| static_cast<unsigned char>(text[size - 1]);
+		};
+		return OrderOf(key(left), key(right));
+	}
+
+	inline bool EqualsShort(const char* left, const char* right, std::size_t size) noexcept {
+		if (size >= 8) {
+			return ((LoadWord<uint64_t>(left) ^ LoadWord<uint64_t>(right))
+				| (LoadWord<uint64_t>(left + size - 8) ^ LoadWord<uint64_t>(right + size - 8))) == 0;
+		}
+		if (size >= 4) {
+			return ((LoadWord<uint32_t>(left) ^ LoadWord<uint32_t>(right))
+				| (LoadWord<uint32_t>(left + size - 4) ^ LoadWord<uint32_t>(right + size - 4))) == 0;
+		}
+		if (size == 0) return true;
+		return left[0] == right[0] && left[size / 2] == right[size / 2] && left[size - 1] == right[size - 1];
+	}
+
+#ifdef NV_STRING_SSE2
+	inline __m128i EqualBytes(const char* left, const char* right) noexcept { return _mm_cmpeq_epi8(LoadBlock(left), LoadBlock(right)); }
+
+	// 1 to 16 bytes checked by IsBlockWithinPage: a bit per byte, set where they differ.
+	inline uint32_t DifferentBytesWithinPage(const char* left, const char* right, std::size_t size) noexcept {
+		return ~static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(LoadBlockOverrun(left), LoadBlockOverrun(right)))) & ByteMask(size);
+	}
+
+	// 17 to 32 bytes as two blocks, the first 16 and the last 16, overlapping: the index of the first differing byte, size when none.
+	inline std::size_t MismatchMedium(const char* left, const char* right, std::size_t size) noexcept {
+		const uint32_t firstMask = static_cast<uint32_t>(_mm_movemask_epi8(EqualBytes(left, right)));
+		if (firstMask != 0xFFFF) return static_cast<std::size_t>(std::countr_zero(~firstMask));
+		const uint32_t lastMask = static_cast<uint32_t>(_mm_movemask_epi8(EqualBytes(left + size - 16, right + size - 16)));
+		return lastMask == 0xFFFF ? size : size - 16 + static_cast<std::size_t>(std::countr_zero(~lastMask));
+	}
+
+	inline bool EqualsMedium(const char* left, const char* right, std::size_t size) noexcept {
+		return _mm_movemask_epi8(_mm_and_si128(EqualBytes(left, right), EqualBytes(left + size - 16, right + size - 16))) == 0xFFFF;
+	}
+#endif
+
+	inline int ByteOrderAt(std::string_view left, std::string_view right, std::size_t index) noexcept {
+		return static_cast<unsigned char>(left[index]) < static_cast<unsigned char>(right[index]) ? -1 : 1;
+	}
+
+	// Up to 16 bytes with integer words, up to 32 with two SSE2 blocks, memcmp above: the C library dispatches to AVX2 there.
+	NV_STRING_EXACT_PATH inline int CompareBytesExact(std::string_view left, std::string_view right) noexcept {
+		const std::size_t commonSize = left.size() < right.size() ? left.size() : right.size();
+		int order;
+		if (commonSize <= 16) order = CompareShort(left.data(), right.data(), commonSize);
+#ifdef NV_STRING_SSE2
+		else if (commonSize <= 32) {
+			const std::size_t index = MismatchMedium(left.data(), right.data(), commonSize);
+			order = index == commonSize ? 0 : ByteOrderAt(left, right, index);
+		}
+#endif
+		else order = std::memcmp(left.data(), right.data(), commonSize);
+		if (order != 0) return order < 0 ? -1 : 1;
+		return OrderOf(left.size(), right.size());
+	}
+
+	// As CompareBytesExact; 1 to 16 bytes inside a page are one masked SSE2 block.
+	inline int CompareBytes(std::string_view left, std::string_view right) noexcept {
+#ifdef NV_STRING_BLOCK_OVERRUN
+		const std::size_t commonSize = left.size() < right.size() ? left.size() : right.size();
+		if (commonSize - 1 < 16 && IsBlockWithinPage(left.data(), right.data())) {
+			const uint32_t different = DifferentBytesWithinPage(left.data(), right.data(), commonSize);
+			return different != 0 ? ByteOrderAt(left, right, static_cast<std::size_t>(std::countr_zero(different))) : OrderOf(left.size(), right.size());
+		}
+#endif
+		return CompareBytesExact(left, right);
+	}
+
+	NV_STRING_EXACT_PATH inline bool EqualsBytesExact(std::string_view left, std::string_view right) noexcept {
+		if (left.size() <= 16) return EqualsShort(left.data(), right.data(), left.size());
+#ifdef NV_STRING_SSE2
+		if (left.size() <= 32) return EqualsMedium(left.data(), right.data(), left.size());
+#endif
+		return std::memcmp(left.data(), right.data(), left.size()) == 0;
+	}
+
+	inline bool EqualsBytes(std::string_view left, std::string_view right) noexcept {
+		if (left.size() != right.size()) return false;
+#ifdef NV_STRING_BLOCK_OVERRUN
+		if (left.size() - 1 < 16 && IsBlockWithinPage(left.data(), right.data())) return DifferentBytesWithinPage(left.data(), right.data(), left.size()) == 0;
+#endif
+		return EqualsBytesExact(left, right);
 	}
 
 	// ------------------------------------------------------------------ argument capture
@@ -476,6 +784,21 @@ namespace string_internal {
 			argument.Custom.Write = &WriteCustomArgument<ValueType>;
 		}
 		return argument;
+	}
+
+	template <class... Arguments>
+	inline constexpr bool HasTextArgument = ((ArgumentTypeOf<Arguments> == ArgumentType::Text) || ...);
+
+	// A text argument inside the destination's buffer would be left dangling when appending grows that buffer.
+	inline bool TextArgumentPointsInto(const string& destination, const ArgumentType* argumentTypes, const FormatArgument* arguments, uint32_t argumentCount) {
+		const uintptr_t bufferStart = reinterpret_cast<uintptr_t>(destination.Data());
+		const uintptr_t bufferEnd = bufferStart + destination.Capacity();
+		for (uint32_t index = 0; index < argumentCount; ++index) {
+			if (argumentTypes[index] != ArgumentType::Text) continue;
+			const uintptr_t textAddress = reinterpret_cast<uintptr_t>(arguments[index].Text.Characters);
+			if (textAddress >= bufferStart && textAddress <= bufferEnd) return true;
+		}
+		return false;
 	}
 
 	// ------------------------------------------------------------------ output
@@ -894,16 +1217,25 @@ namespace string_internal {
 } // namespace string_internal
 
 // ---------------------------------------------------------------------- nv::string members that use string_internal
+inline int string::Compare(std::string_view other, CaseSensitivity sensitivity) const noexcept {
+	if (sensitivity == CaseSensitivity::Insensitive) return string_internal::CompareIgnoringCase(View(), other);
+	return string_internal::CompareBytes(View(), other);
+}
+
+inline bool string::Equals(std::string_view other, CaseSensitivity sensitivity) const noexcept {
+	return sensitivity == CaseSensitivity::Sensitive ? string_internal::EqualsBytes(View(), other) : string_internal::EqualsIgnoringCase(View(), other);
+}
+
 inline bool string::StartsWith(std::string_view prefix, CaseSensitivity sensitivity) const {
 	if (prefix.size() > CharacterCount) return false;
 	const std::string_view start = View().substr(0, prefix.size());
-	return sensitivity == CaseSensitivity::Sensitive ? start == prefix : string_internal::EqualsIgnoringCase(start, prefix);
+	return sensitivity == CaseSensitivity::Sensitive ? string_internal::EqualsBytes(start, prefix) : string_internal::EqualsIgnoringCase(start, prefix);
 }
 
 inline bool string::EndsWith(std::string_view suffix, CaseSensitivity sensitivity) const {
 	if (suffix.size() > CharacterCount) return false;
 	const std::string_view ending = View().substr(CharacterCount - suffix.size());
-	return sensitivity == CaseSensitivity::Sensitive ? ending == suffix : string_internal::EqualsIgnoringCase(ending, suffix);
+	return sensitivity == CaseSensitivity::Sensitive ? string_internal::EqualsBytes(ending, suffix) : string_internal::EqualsIgnoringCase(ending, suffix);
 }
 
 inline std::string_view string::TrimmedView(bool trimStart, bool trimEnd) const {
@@ -937,6 +1269,12 @@ string string::From(const Value& value, const FormatOptions& options) {
 	return result;
 }
 
+// Not a default argument: clang can't use FormatOptions' member initializers inside string, before string is complete.
+template <class Value>
+string string::From(const Value& value) {
+	return From(value, FormatOptions{});
+}
+
 template <FormatLiteral FormatText, class... Arguments>
 string& string::AppendFormat(const Arguments&... arguments) {
 	using namespace string_internal;
@@ -945,6 +1283,9 @@ string& string::AppendFormat(const Arguments&... arguments) {
 	static_assert(CountArgumentsAreIntegers<Arguments...>(compiledFormat), "nv::string::Format: '*' width and '.*' precision need integer arguments");
 
 	const FormatArgument capturedArguments[sizeof...(Arguments) + 1] = { CaptureArgument(arguments)... };
+	if constexpr (HasTextArgument<Arguments...>) {
+		if (TextArgumentPointsInto(*this, ArgumentTypesOf<Arguments...>, capturedArguments, sizeof...(Arguments))) return Append(Format<FormatText>(arguments...).View());
+	}
 	for (uint32_t segmentIndex = 0; segmentIndex < compiledFormat.SegmentCount; ++segmentIndex) {
 		const FormatSegment& segment = compiledFormat.Segments[segmentIndex];
 		if (segment.LiteralLength != 0) Append(compiledFormat.Text + segment.LiteralOffset, segment.LiteralLength);
@@ -968,6 +1309,10 @@ string& string::AppendFormat(std::string_view formatText, const Arguments&... ar
 		return AppendFormat(formatCopy.View(), arguments...);
 	}
 	const string_internal::FormatArgument capturedArguments[sizeof...(Arguments) + 1] = { string_internal::CaptureArgument(arguments)... };
+	if constexpr (string_internal::HasTextArgument<Arguments...>) {
+		if (string_internal::TextArgumentPointsInto(*this, string_internal::ArgumentTypesOf<Arguments...>, capturedArguments, sizeof...(Arguments)))
+			return Append(Format(formatText, arguments...).View());
+	}
 	string_internal::FormatWithArguments(*this, formatText, string_internal::ArgumentTypesOf<Arguments...>, capturedArguments, sizeof...(Arguments));
 	return *this;
 }

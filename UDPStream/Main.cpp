@@ -16,8 +16,6 @@
 #include "NetWork.h"
 #include "ClockDrift.h"
 
-//static network Network = {};
-
 _Use_decl_annotations_
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
 	CustomWindow window(hInstance, lpCmdLine);
@@ -25,20 +23,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 	nv::file_log_sink logFile("UDPStream.log");
 	Network network;
 	network.SetLogSink(&logFile);
-	/*
-	ClockDrift clockDrift;
-	
-	clockDrift.Monitor();
-	//Network.Create(UDP, IPv4, 7777);
-	Network.Create(UDP, IPv6, 19030);
-
-	//Network.Connect(UDP, IPv4, "109.88.24.105", 7777);
-	Network.Connect(UDP, IPv6, "::1", 19030);
-	// ::1
-	// 2a01:cc00:c641:1400:36b7:4284:afa7:e166
-	clockDrift.Compute();
-	OutputDebugString(SFormat("Clock Drift: %f ppm\n", clockDrift.GetDriftPartsPerMillion()).Source);
-	*/
 	do {
 		MSG hMSG = {};
 

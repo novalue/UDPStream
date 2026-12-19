@@ -25,6 +25,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <cerrno>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/epoll.h>
@@ -167,11 +168,9 @@ public:
 	bool IsEmpty() const noexcept { return m_QueuedBytes == 0; }
 
 	// False when the hard limit would be passed. dropped counts the packets dropped as stale, this one included.
-	bool Push(std::span<const uint8_t> packet, uint32_t softLimit, uint32_t hardLimit, uint64_t& dropped) {
-		data_type type;
-		uint32_t sequence;
-		ReadField(packet.data(), offsetof(packet_header, DataType), &type, sizeof(type));
-		ReadField(packet.data(), offsetof(packet_header, Sequence), &sequence, sizeof(sequence));
+	bool Push(std::span<const uint8_t> packet, packet_contents contents, uint32_t softLimit, uint32_t hardLimit, uint64_t& dropped) {
+		const data_type type = contents.Type;
+		const uint32_t sequence = contents.Sequence;
 
 		// The rest of a message already partly dropped is useless to the receiver.
 		if (IsDroppable(type) && m_DroppedSequence[static_cast<uint8_t>(type)] == sequence) {
@@ -263,8 +262,8 @@ private:
 		m_Head = 0;
 	}
 
-	// Drops the oldest AUDIO and VIDEO messages not started yet, each with all its queued fragments, until the queue is
-	// back under the limit.
+	// Drops the oldest packets of AUDIO and VIDEO not started yet, each with the queued packets starting with the same
+	// message, until the queue is back under the limit.
 	void DropStale(uint32_t softLimit, uint64_t& dropped) noexcept {
 		const uint32_t started = (std::max)(m_InFlightSlots, m_HeadOffset > 0 ? 1u : 0u);
 		for (uint32_t index = started; index < m_Count && m_QueuedBytes - m_InFlightBytes > softLimit; ++index) {
@@ -432,7 +431,8 @@ struct connection_impl final : tcp_connection, std::enable_shared_from_this<conn
 		: Loop(loop), Socket(socket), RemoteAddress(remote), SoftLimit(config.SendQueueSoftLimit), HardLimit(config.SendQueueHardLimit) {}
 	~connection_impl() { if (Socket != InvalidSocket) CloseSocket(Socket); }
 
-	bool SendPacket(std::span<const uint8_t> packet) noexcept;
+	bool SendPacket(std::span<const uint8_t> packet, packet_contents contents, bool isFlushed) noexcept;
+	void Flush() noexcept;
 	void RequestClose(bool flush) noexcept;
 	// Any thread, under Lock: asks the loop thread to end the connection.
 	void RequestFailureLocked(disconnect_reason reason) noexcept;
@@ -622,7 +622,7 @@ void io_loop_state::Wake() noexcept {
 #endif
 }
 
-bool connection_impl::SendPacket(std::span<const uint8_t> packet) noexcept {
+bool connection_impl::SendPacket(std::span<const uint8_t> packet, packet_contents contents, bool isFlushed) noexcept {
 	if (packet.size() < HeaderSize || packet.size() > MaxDatagramSize) return false;
 	uint16_t payloadSize;
 	ReadField(packet.data(), offsetof(packet_header, PayloadSize), &payloadSize, sizeof(payloadSize));
@@ -632,7 +632,7 @@ bool connection_impl::SendPacket(std::span<const uint8_t> packet) noexcept {
 	if (IsFailed || IsCloseRequested || IsFailureRequested || Loop == nullptr) return false;
 	bool isQueued;
 	try {
-		isQueued = Queue.Push(packet, SoftLimit, HardLimit, PacketsDropped);
+		isQueued = Queue.Push(packet, contents, SoftLimit, HardLimit, PacketsDropped);
 	}
 	catch (...) {
 		isQueued = false;
@@ -641,8 +641,13 @@ bool connection_impl::SendPacket(std::span<const uint8_t> packet) noexcept {
 		RequestFailureLocked(disconnect_reason::QUEUE_FULL);
 		return false;
 	}
-	WriteLocked();
+	if (isFlushed) WriteLocked();
 	return true;
+}
+
+void connection_impl::Flush() noexcept {
+	std::scoped_lock lock(Lock);
+	WriteLocked();
 }
 
 void connection_impl::RequestClose(bool flush) noexcept {
@@ -1418,9 +1423,11 @@ const endpoint& udp_socket::Local() const noexcept { return static_cast<const de
 
 const endpoint& tcp_listener::Local() const noexcept { return static_cast<const detail::listener_impl&>(*this).LocalAddress; }
 
-bool tcp_connection::Send(std::span<const uint8_t> packet) noexcept {
-	return static_cast<detail::connection_impl&>(*this).SendPacket(packet);
+bool tcp_connection::Send(std::span<const uint8_t> packet, packet_contents contents, bool isFlushed) noexcept {
+	return static_cast<detail::connection_impl&>(*this).SendPacket(packet, contents, isFlushed);
 }
+
+void tcp_connection::Flush() noexcept { static_cast<detail::connection_impl&>(*this).Flush(); }
 
 void tcp_connection::Close(bool flush) noexcept { static_cast<detail::connection_impl&>(*this).RequestClose(flush); }
 
@@ -1441,6 +1448,39 @@ connection_stats tcp_connection::Stats() const noexcept {
 	stats.PacketsDropped = self.PacketsDropped;
 	stats.QueuedBytes = self.Queue.QueuedBytes();
 	return stats;
+}
+
+endpoint Resolve(const std::string& host, uint16_t port, ip_family family, int& error) {
+	// getaddrinfo would give the local machine.
+	if (host.empty()) {
+		error = EAI_NONAME;
+		return {};
+	}
+#ifdef _WIN32
+	WSADATA data;
+	error = WSAStartup(MAKEWORD(2, 2), &data);
+	if (error != 0) return {};
+#endif
+	addrinfo hints{};
+	hints.ai_family = family == ip_family::IPV4 ? AF_INET : family == ip_family::IPV6 ? AF_INET6 : AF_UNSPEC;
+	// One entry per address, instead of one per socket type.
+	hints.ai_socktype = SOCK_DGRAM;
+	addrinfo* found = nullptr;
+	endpoint result;
+	error = getaddrinfo(host.c_str(), nullptr, &hints, &found);
+	if (error == 0) {
+		for (const addrinfo* entry = found; entry && !result.IsValid(); entry = entry->ai_next) {
+			result = detail::FromSockaddr(entry->ai_addr);
+			// A mapped address asked as IPv6 comes back as IPv4.
+			if (family != ip_family::NONE && result.Family != family) result = {};
+		}
+		freeaddrinfo(found);
+		if (result.IsValid()) result.Port = port;
+	}
+#ifdef _WIN32
+	WSACleanup();
+#endif
+	return result;
 }
 
 } // namespace net
