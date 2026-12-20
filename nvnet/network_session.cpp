@@ -928,7 +928,7 @@ receive_status session_link::ReceiveFrames(const packet_header& header, message&
 	return result;
 }
 
-unseal_result session_link::Unseal(const packet_header& header, message& datagram) const noexcept {
+unseal_result session_link::Unseal(const crypto::secret_key& receiveKey, const packet_header& header, message& datagram) noexcept {
 	// What Receive drops before opening, or opens otherwise, it gets sealed.
 	if (datagram.Size() != HeaderSize + header.PayloadSize || datagram.Size() > MaxDatagramSize) return unseal_result::SEALED;
 	if (header.PacketNumber == 0 || header.PayloadSize < PacketTagSize) return unseal_result::SEALED;
@@ -938,7 +938,7 @@ unseal_result session_link::Unseal(const packet_header& header, message& datagra
 	const uint32_t textSize = header.PayloadSize - PacketTagSize;
 	crypto::mac tag;
 	std::memcpy(tag.data(), bytes.data() + HeaderSize + textSize, PacketTagSize);
-	const bool isOpened = crypto::OpenPacket(bytes.subspan(HeaderSize, textSize), tag, m_ReceiveKey, header.PacketNumber, bytes.first(HeaderSize));
+	const bool isOpened = crypto::OpenPacket(bytes.subspan(HeaderSize, textSize), tag, receiveKey, header.PacketNumber, bytes.first(HeaderSize));
 	return isOpened ? unseal_result::OPENED : unseal_result::BAD_MAC;
 }
 

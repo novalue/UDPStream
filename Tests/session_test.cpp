@@ -17,7 +17,9 @@
 #include <thread>
 #include <vector>
 
+#include "network_aead.h"
 #include "network_session.h"
+#include "ThirdParty/monocypher/monocypher.h"
 
 static std::atomic<uint64_t> g_Allocations{ 0 };
 void* operator new(size_t size) {
@@ -1086,6 +1088,44 @@ static void TestCrypto() {
 		std::span<uint8_t> empty;
 		crypto::SealPacket(empty, tag, key, 1, additional);
 		CHECK(crypto::OpenPacket(empty, tag, key, 1, additional) && !crypto::OpenPacket(empty, tag, key, 2, additional));
+	}
+
+	{   // Packets of every size, by AVX2 and by SSE2 blocks: as Monocypher seals them.
+		std::mt19937_64 random(11);
+		const bool hasAvx2 = crypto::detail::EnableAvx2(true);
+		for (const bool isAvx2 : { hasAvx2, false }) {
+			crypto::detail::EnableAvx2(isAvx2);
+			for (size_t size = 0; size <= 1300; ++size) {
+				crypto::secret_key key;
+				for (uint8_t& byte : key.Bytes) byte = static_cast<uint8_t>(random());
+				std::array<uint8_t, HeaderSize> additional;
+				for (uint8_t& byte : additional) byte = static_cast<uint8_t>(random());
+				const uint64_t number = random();
+				std::vector<uint8_t> plain(size);
+				for (uint8_t& byte : plain) byte = static_cast<uint8_t>(random());
+
+				std::vector<uint8_t> expected = plain;
+				crypto::mac expectedTag;
+				uint8_t nonceValue[12] = {};
+				for (size_t index = 0; index < 8; ++index) nonceValue[4 + index] = static_cast<uint8_t>(number >> (8 * index));
+				crypto_aead_ctx context;
+				crypto_aead_init_ietf(&context, key.data(), nonceValue);
+				crypto_aead_write(&context, expected.data(), expectedTag.data(), additional.data(), additional.size(), expected.data(), size);
+
+				std::vector<uint8_t> text = plain;
+				crypto::mac tag;
+				crypto::SealPacket(text, tag, key, number, additional);
+				CHECK(text == expected && crypto::Equal(tag, expectedTag));
+				if (size > 0) {
+					std::vector<uint8_t> altered = text;
+					altered[size - 1] ^= 0x80;
+					const std::vector<uint8_t> before = altered;
+					CHECK(!crypto::OpenPacket(altered, tag, key, number, additional) && altered == before);
+				}
+				CHECK(crypto::OpenPacket(text, tag, key, number, additional) && text == plain);
+			}
+		}
+		crypto::detail::EnableAvx2(true);
 	}
 
 	CHECK(crypto::Random<uint64_t>() != crypto::Random<uint64_t>());

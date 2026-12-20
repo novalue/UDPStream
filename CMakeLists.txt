@@ -39,6 +39,8 @@ add_library(monocypher STATIC
 
 # The network library: sockets, sessions, congestion control, server and client.
 add_library(nvnet STATIC
+	${NVNET_SOURCE_DIR}/network_aead.cpp
+	${NVNET_SOURCE_DIR}/network_aead.h
 	${NVNET_SOURCE_DIR}/network_client.cpp
 	${NVNET_SOURCE_DIR}/network_client.h
 	${NVNET_SOURCE_DIR}/network_clock.cpp

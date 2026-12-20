@@ -1,4 +1,5 @@
 #include "network_crypto.h"
+#include "network_aead.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -139,27 +140,12 @@ bool Open(std::span<uint8_t> plain, const mac& tag, const secret_key& key, const
 		cipher.data(), cipher.size()) == 0;
 }
 
-// The RFC 8439 nonce: 4 zero bytes, then the packet number in little-endian.
-static void InitPacketContext(crypto_aead_ctx& context, const secret_key& key, uint64_t packetNumber) noexcept {
-	uint8_t nonceValue[12] = {};
-	for (size_t index = 0; index < 8; ++index) nonceValue[4 + index] = static_cast<uint8_t>(packetNumber >> (8 * index));
-	crypto_aead_init_ietf(&context, key.data(), nonceValue);
-}
-
 void SealPacket(std::span<uint8_t> text, mac& tag, const secret_key& key, uint64_t packetNumber, std::span<const uint8_t> additionalData) noexcept {
-	crypto_aead_ctx context;
-	InitPacketContext(context, key, packetNumber);
-	crypto_aead_write(&context, text.data(), tag.data(), additionalData.data(), additionalData.size(), text.data(), text.size());
-	crypto_wipe(&context, sizeof(context));
+	detail::AeadSeal(text.data(), text.size(), tag.data(), key.data(), packetNumber, additionalData.data(), additionalData.size());
 }
 
 bool OpenPacket(std::span<uint8_t> text, const mac& tag, const secret_key& key, uint64_t packetNumber, std::span<const uint8_t> additionalData) noexcept {
-	crypto_aead_ctx context;
-	InitPacketContext(context, key, packetNumber);
-	const bool isAuthentic = crypto_aead_read(&context, text.data(), tag.data(), additionalData.data(), additionalData.size(),
-		text.data(), text.size()) == 0;
-	crypto_wipe(&context, sizeof(context));
-	return isAuthentic;
+	return detail::AeadOpen(text.data(), text.size(), tag.data(), key.data(), packetNumber, additionalData.data(), additionalData.size());
 }
 
 session_keys DeriveSessionKeys(const secret_key& shared, const public_key& clientPublic, const public_key& serverPublic) noexcept {

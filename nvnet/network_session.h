@@ -370,7 +370,10 @@ public:
 	// Opens the datagram's payload in place for Receive, reading nothing of the link but the keys Open set: the owner may
 	// call it outside the lock of its other calls, while one of them runs, so they do not wait for the decryption. Echo
 	// packets are left sealed: a reply is the request as it came, and opens with the other key.
-	unseal_result Unseal(const packet_header& header, message& datagram) const noexcept;
+	unseal_result Unseal(const packet_header& header, message& datagram) const noexcept { return Unseal(m_ReceiveKey, header, datagram); }
+	// The same with this link's ReceiveKey, kept by the owner: it opens datagrams without touching the link at all.
+	static unseal_result Unseal(const crypto::secret_key& receiveKey, const packet_header& header, message& datagram) noexcept;
+	const crypto::secret_key& ReceiveKey() const noexcept { return m_ReceiveKey; }
 
 	// Resends, heartbeats, delayed acknowledgements and reassembly timeouts, then FlushAck: call it often (every few
 	// milliseconds).

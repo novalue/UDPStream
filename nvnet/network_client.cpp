@@ -123,6 +123,8 @@ struct client_core final : io_handler, link_host {
 	session_config LinkConfig;
 	// Also, briefly, the pending session being left.
 	std::optional<session_link> Link;
+	// Changes with every Link made or ended.
+	uint64_t LinkGeneration = 0;
 	uint32_t Reconnects = 0;
 	// While Poll makes handler calls: the messages they send are packed, and sent when Poll returns.
 	bool IsCorked = false;
@@ -131,6 +133,9 @@ struct client_core final : io_handler, link_host {
 
 	// I/O thread only.
 	uint64_t NextTickUs = 0;
+	// Link's ReceiveKey, to open datagrams before taking Lock; 0 when there was no Link.
+	crypto::secret_key IoReceiveKey;
+	uint64_t IoKeyGeneration = 0;
 
 	std::atomic<client_state> PublicState{ client_state::DISCONNECTED };
 	std::atomic<uint32_t> PublicClientId{ 0 };
@@ -183,6 +188,7 @@ struct client_core final : io_handler, link_host {
 	void SendHandshake(uint64_t nowUs);
 	void Tick();
 	void FlushAck();
+	void KeepReceiveKey() noexcept;
 	void Receive(message& datagram, tcp_connection* connection);
 	void ReceiveHandshake(const packet_header& header, std::span<const uint8_t> datagram, uint64_t nowUs);
 	void ReceiveChallenge(std::span<const uint8_t> payload, uint64_t nowUs);
@@ -404,6 +410,7 @@ void client_core::CloseTcp(bool flush) {
 
 void client_core::EndLink() noexcept {
 	Link.reset();
+	++LinkGeneration;
 	PublicClientId.store(0, std::memory_order_release);
 }
 
@@ -411,6 +418,7 @@ void client_core::EndLink() noexcept {
 void client_core::Leave(uint64_t nowUs) {
 	if (!Link && Phase == handshake_phase::AUTH && PendingClientId != 0) {
 		Link.emplace(session_role::CLIENT, Config.Transport, Config.Session, Pool, *this);
+		++LinkGeneration;
 		Link->Open(PendingClientId, PendingSignature, Keys, nowUs);
 	}
 	if (Link) Link->SendDisconnect(close_reason::LEAVING, nowUs);
@@ -515,10 +523,20 @@ void client_core::SendHandshake(uint64_t nowUs) {
 void client_core::FlushAck() {
 	const udp_batch::locked_scope sending(Lock, Batch);
 	if (Link) Link->FlushAck(NowUs());
+	KeepReceiveKey();
+}
+
+void client_core::KeepReceiveKey() noexcept {
+	const uint64_t generation = Link ? LinkGeneration : 0;
+	if (IoKeyGeneration == generation) return;
+	if (Link) IoReceiveKey = Link->ReceiveKey();
+	else crypto::Wipe(IoReceiveKey.data(), crypto::KeySize);
+	IoKeyGeneration = generation;
 }
 
 void client_core::Tick() {
 	const udp_batch::locked_scope sending(Lock, Batch);
+	KeepReceiveKey();
 	// Read under Lock: an application call may have used a later time.
 	const uint64_t nowUs = NowUs();
 	switch (Phase) {
@@ -558,12 +576,22 @@ void client_core::Tick() {
 }
 
 void client_core::Receive(message& datagram, tcp_connection* connection) {
+	packet_header header;
+	const header_status status = ReadHeader(datagram.Data(), header);
+	// Opened before taking Lock, so the application's calls do not wait for it, with the key of the Link seen last.
+	const uint64_t keyGeneration = IoKeyGeneration;
+	unseal_result unsealed = unseal_result::SEALED;
+	if (keyGeneration != 0 && status == header_status::VALID) unsealed = session_link::Unseal(IoReceiveKey, header, datagram);
+
 	const udp_batch::locked_scope sending(Lock, Batch);
 	// Over TCP, only the current connection speaks for the server.
 	if (connection != Tcp.get()) return;
+	if (unsealed != unseal_result::SEALED && keyGeneration != LinkGeneration) {
+		// Opened for a Link since ended: it was that session's.
+		if (unsealed == unseal_result::OPENED) return;
+		unsealed = unseal_result::SEALED;
+	}
 	const uint64_t nowUs = NowUs();
-	packet_header header;
-	const header_status status = ReadHeader(datagram.Data(), header);
 	if (status == header_status::VERSION_MISMATCH) {
 		if (Phase == handshake_phase::HELLO) FailAttempt(close_reason::VERSION_MISMATCH, nowUs);
 		return;
@@ -579,7 +607,7 @@ void client_core::Receive(message& datagram, tcp_connection* connection) {
 	}
 
 	if (Link) {
-		const receive_status result = Link->Receive(header, datagram, nowUs);
+		const receive_status result = Link->Receive(header, datagram, nowUs, unsealed);
 		if (result == receive_status::UNKNOWN_SESSION) {
 			Lose(close_reason::SESSION_LOST, nowUs);
 		}
@@ -730,6 +758,7 @@ void client_core::OpenSession(const packet_header& header, const accept_payload&
 	}
 
 	Link.emplace(session_role::CLIENT, Config.Transport, LinkConfig, Pool, *this);
+	++LinkGeneration;
 	Link->Open(header.ClientId, header.Signature, Keys, nowUs);
 	Keys = {};
 	Phase = handshake_phase::NONE;
