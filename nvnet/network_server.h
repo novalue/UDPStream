@@ -66,6 +66,11 @@ public:
 		(void)clientId;
 		(void)bytesPerSecond;
 	}
+	// TCP: SendBulk refused, and the client's connection has since sent enough to take more. None after OnDisconnected.
+	virtual void OnBulkReady(server& owner, uint32_t clientId) {
+		(void)owner;
+		(void)clientId;
+	}
 
 protected:
 	~server_handler() = default;
@@ -164,7 +169,7 @@ public:
 	bool Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed = true);
 	// A COMMAND of low priority, for bulk data such as a file: see session_link::SendReliable. In order with the other bulk
 	// ones; over UDP a COMMAND sent by Send after it may arrive first. Over TCP, false while the connection holds
-	// BulkStreamQueueLimit bytes.
+	// BulkStreamQueueLimit bytes, and OnBulkReady follows once it can take more.
 	bool SendBulk(uint32_t clientId, std::span<const uint8_t> data, bool isFlushed = true);
 	// Sends the messages waiting for the client. False when the client is unknown or closed.
 	bool Flush(uint32_t clientId);

@@ -202,6 +202,9 @@ public:
 	// up into the peer's own queue, as a slow reader makes it. Packets read already wait too, and the peer closing is
 	// reported once resumed.
 	void PauseReceive(bool isPaused);
+	// OnDrained follows, once, when the send queue holds at most bytes; a second call replaces the mark. False, nothing
+	// watched, when it holds that little already or the connection is closed.
+	bool WatchDrain(uint64_t bytes) noexcept;
 
 	const endpoint& Remote() const noexcept;
 	// The address it is bound to. A connection made by Connect may show only its port until OnConnected.
@@ -228,6 +231,8 @@ public:
 	virtual void OnPacket(tcp_connection& connection, message& packet) = 0;
 	// Last call for this connection.
 	virtual void OnDisconnected(tcp_connection& connection, disconnect_reason reason) = 0;
+	// The send queue came down to the mark of WatchDrain.
+	virtual void OnDrained(tcp_connection& connection) { (void)connection; }
 
 protected:
 	~io_handler() = default;

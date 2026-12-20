@@ -954,6 +954,11 @@ bool transfer_link::OnMessage(std::span<const uint8_t> data, uint64_t nowUs) {
 	return true;
 }
 
+void transfer_link::Refill(uint64_t nowUs) {
+	std::scoped_lock lock(m_Lock);
+	SendData(nowUs);
+}
+
 void transfer_link::Pump(uint64_t nowUs, uint64_t rttUs) {
 	std::scoped_lock lock(m_Lock);
 	if (rttUs != 0) m_PathRttUs = rttUs;

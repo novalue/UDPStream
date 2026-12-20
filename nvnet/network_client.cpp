@@ -24,7 +24,7 @@ static constexpr uint64_t MaxHandshakeResendUs = 1'000'000;
 static constexpr uint64_t FirstReconnectDelayUs = 250'000;
 static constexpr uint64_t MaxReconnectDelayUs = 5'000'000;
 
-enum class client_event_type : uint8_t { CONNECTED, MESSAGE, DISCONNECTED, RATE_CHANGED };
+enum class client_event_type : uint8_t { CONNECTED, MESSAGE, DISCONNECTED, RATE_CHANGED, BULK_READY };
 
 struct client_event {
 	client_event_type Type = client_event_type::MESSAGE;
@@ -211,6 +211,13 @@ struct client_core final : io_handler, link_host {
 	void OnConnected(const std::shared_ptr<tcp_connection>&, tcp_listener*) override {}
 	void OnPacket(tcp_connection& connection, message& packet) override { Receive(packet, &connection); }
 	void OnDisconnected(tcp_connection& connection, disconnect_reason reason) override;
+	void OnDrained(tcp_connection& connection) override {
+		std::scoped_lock lock(Lock);
+		if (Tcp.get() != &connection || !Link) return;
+		client_event event;
+		event.Type = client_event_type::BULK_READY;
+		Push(std::move(event));
+	}
 };
 
 // ====================================================================================================================
@@ -251,7 +258,7 @@ bool client_core::Send(data_type type, std::span<const uint8_t> data, bool isFlu
 bool client_core::SendBulk(std::span<const uint8_t> data, bool isFlushed) {
 	const udp_batch::locked_scope sending(Lock, Batch);
 	if (!Link) return false;
-	if (Tcp && Tcp->Stats().QueuedBytes >= BulkStreamQueueLimit) return false;
+	if (Tcp && Tcp->Stats().QueuedBytes >= BulkStreamQueueLimit && Tcp->WatchDrain(BulkStreamReadyMark)) return false;
 	return Link->SendReliable(data, NowUs(), isFlushed && !IsCorked, true);
 }
 
@@ -285,6 +292,7 @@ uint32_t client_core::Poll(uint32_t maxCalls, uint32_t maxWaitMs) {
 			case client_event_type::MESSAGE: Handler.OnMessage(Owner, event.Data); break;
 			case client_event_type::DISCONNECTED: Handler.OnDisconnected(Owner, event.Reason, event.IsReconnecting); break;
 			case client_event_type::RATE_CHANGED: Handler.OnRateChanged(Owner, event.Rate); break;
+			case client_event_type::BULK_READY: Handler.OnBulkReady(Owner); break;
 		}
 		++calls;
 	}

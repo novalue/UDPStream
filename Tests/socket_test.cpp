@@ -64,6 +64,9 @@ struct recorder final : io_handler {
 		if (PauseAt != 0 && Packets.size() == PauseAt) connection.PauseReceive(true);
 	}
 	void OnDisconnected(tcp_connection& connection, disconnect_reason reason) override { Disconnected.push_back({ &connection, reason }); }
+	// With the bytes queued at the call.
+	std::vector<std::pair<tcp_connection*, uint64_t>> Drained;
+	void OnDrained(tcp_connection& connection) override { Drained.push_back({ &connection, connection.Stats().QueuedBytes }); }
 };
 
 static std::vector<uint8_t> MakePacket(data_type type, uint32_t sequence, uint32_t payloadSize, uint32_t seed,
@@ -682,6 +685,10 @@ static void TestPauseReceive() {
 	std::printf("  %zu packets sent before 1 MiB waited in the sender's queue\n", sent.size());
 	CHECK(queued >= (1 << 20));
 	CHECK(pair.Server.Packets.empty());
+	// Told once, when the queue is down to the mark.
+	CHECK(client.WatchDrain(64 << 10));
+	pair.Pump([] { return false; }, 20);
+	CHECK(pair.Client.Drained.empty());
 
 	// Paused again in the middle of what was read.
 	pair.Server.PauseAt = 100;
@@ -694,6 +701,11 @@ static void TestPauseReceive() {
 	CHECK(pair.Pump([&] { return pair.Server.Packets.size() == sent.size(); }, 10000));
 	CHECK(pair.Server.Packets == sent);
 	CHECK(pair.Pump([&] { return client.Stats().QueuedBytes == 0; }));
+	CHECK(pair.Pump([&] { return !pair.Client.Drained.empty(); }));
+	pair.Pump([] { return false; }, 20);
+	CHECK(pair.Client.Drained.size() == 1);
+	if (!pair.Client.Drained.empty()) CHECK(pair.Client.Drained[0].first == &client && pair.Client.Drained[0].second <= (64 << 10));
+	CHECK(!client.WatchDrain(64 << 10));
 
 	// The peer closing while paused is reported once resumed, after its last packet.
 	server.PauseReceive(true);

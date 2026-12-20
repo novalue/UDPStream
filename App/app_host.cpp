@@ -309,6 +309,10 @@ void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason rea
 	if (wasConnected) m_Log.Info<"%^ left: %^">(name, net::NameOf(reason));
 }
 
+void host::OnBulkReady(net::server&, uint32_t clientId) {
+	if (const std::shared_ptr<transfer_link> link = FindTransfers(clientId)) link->Refill(net::NowUs());
+}
+
 void host::RunSampler() {
 	std::vector<uint32_t> clientIds;
 	std::vector<net::session_stats> stats;

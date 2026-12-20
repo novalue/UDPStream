@@ -112,6 +112,7 @@ private:
 	void OnConnected(net::server& owner, uint32_t clientId) override;
 	void OnMessage(net::server& owner, uint32_t clientId, net::message& received) override;
 	void OnDisconnected(net::server& owner, uint32_t clientId, net::close_reason reason) override;
+	void OnBulkReady(net::server& owner, uint32_t clientId) override;
 
 	void RunSampler();
 

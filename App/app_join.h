@@ -129,6 +129,7 @@ private:
 	void OnConnected(net::client& owner, uint32_t clientId) override;
 	void OnMessage(net::client& owner, net::message& received) override;
 	void OnDisconnected(net::client& owner, net::close_reason reason, bool isReconnecting) override;
+	void OnBulkReady(net::client& owner) override;
 
 	void Run();
 	void Generate(uint64_t nowUs);

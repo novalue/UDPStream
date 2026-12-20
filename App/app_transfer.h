@@ -90,8 +90,8 @@ inline constexpr uint64_t MaxTransferWindow = 4 << 20;
 inline constexpr uint64_t TransferQueueUs = 100'000;
 inline constexpr uint64_t TransferWindowHeadroom = 32 << 10;
 // The receiver acknowledges every this many bytes, and again when this long passed without: acknowledgements are not
-// resent by the session, and a lost one could hold a full window. Over TCP the sender refills on them: kept well below
-// net::BulkStreamQueueLimit, or the connection drains before the next one and the sender waits for its next pump.
+// resent by the session, and a lost one could hold a full window. Over TCP the sender refills when the connection takes
+// more (Refill), the window not reached.
 inline constexpr uint64_t TransferAckBytes = 16 << 10;
 inline constexpr uint64_t TransferReackUs = 200'000;
 inline constexpr uint32_t MaxFileNameSize = 255;
@@ -185,7 +185,8 @@ struct remote_files {
 enum class transfer_role : uint8_t { CLIENT, SERVER };
 
 // A session's transfers, or for the client its transfers across sessions. Thread-safe. The owner opens it with the
-// session, feeds it the session's transfer messages and calls Pump often; it sends from those calls only, not flushed.
+// session, feeds it the session's transfer messages, calls Pump often and Refill on OnBulkReady; it sends from those
+// calls only, not flushed.
 class transfer_link {
 public:
 	// CONTROL: a reliable COMMAND. DATA: a bulk COMMAND, which a CONTROL sent later may pass: data is only sent once the
@@ -210,6 +211,8 @@ public:
 	// Starts what waits, sends what the window allows, and keeps the rates. rttUs: the session's measured round trip, 0
 	// when not yet.
 	void Pump(uint64_t nowUs, uint64_t rttUs);
+	// The session takes bulk data again (OnBulkReady): sends what the window allows.
+	void Refill(uint64_t nowUs);
 
 	// Sends a file of the upload folder: the client uploads, the server pushes. Its id, 0 with error.
 	uint32_t Send(std::string_view name, std::string& error);

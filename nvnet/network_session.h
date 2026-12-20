@@ -61,8 +61,10 @@ static_assert(ReliableWindow <= MaxOrderGap);
 // Bulk COMMANDs are refused past this many in flight: the rest of the window stays for the others.
 inline constexpr uint32_t BulkReliableWindow = ReliableWindow * 3 / 4;
 // Over TCP, client::SendBulk and server::SendBulk refuse while the connection holds this many bytes the system has not
-// taken: what waits behind them stays with the application, not ahead of the other messages.
+// taken: what waits behind them stays with the application, not ahead of the other messages. The handler's OnBulkReady
+// follows a refusal once the connection is down to BulkStreamReadyMark.
 inline constexpr uint64_t BulkStreamQueueLimit = 64 << 10;
+inline constexpr uint64_t BulkStreamReadyMark = BulkStreamQueueLimit / 2;
 // A COMMAND is at most 64 fragments: received fragments fit a 64-bit mask.
 inline constexpr uint32_t MaxReliableFragments = 64;
 inline constexpr uint32_t MaxReliableMessageLimit = MaxReliableFragments * MaxFragmentPayload;

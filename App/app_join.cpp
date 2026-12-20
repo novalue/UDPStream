@@ -365,6 +365,10 @@ void joiner::OnMessage(net::client&, net::message& received) {
 	m_Tracker.Echo(received.Data(), net::NowUs(), m_HasOffset, m_OffsetUs);
 }
 
+void joiner::OnBulkReady(net::client&) {
+	Link()->Refill(net::NowUs());
+}
+
 void joiner::OnDisconnected(net::client& owner, net::close_reason reason, bool isReconnecting) {
 	Link()->Close(net::NowUs());
 	const std::string& server = m_ServerName;

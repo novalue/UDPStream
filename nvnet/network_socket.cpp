@@ -555,6 +555,9 @@ struct connection_impl final : tcp_connection, std::enable_shared_from_this<conn
 	uint64_t CloseDeadlineUs = 0;
 	uint64_t PacketsSent = 0;
 	uint64_t PacketsDropped = 0;
+	// WatchDrain's mark, NoDrainMark when none; IsDrainPending: reached, OnDrained not made yet.
+	uint64_t DrainMark = NoDrainMark;
+	bool IsDrainPending = false;
 #ifdef _WIN32
 	bool IsSending = false;
 	connection_operation ReceiveOperation{ operation_kind::TCP_RECEIVE, this };
@@ -591,6 +594,10 @@ struct connection_impl final : tcp_connection, std::enable_shared_from_this<conn
 	void RequestFailureLocked(disconnect_reason reason) noexcept;
 	// Under Lock: starts writing what is queued, or ends the stream once a flushing close emptied it.
 	void WriteLocked() noexcept;
+	// Under Lock, after the queue shrank: asks the loop for OnDrained once the mark is reached.
+	void NoteDrainLocked() noexcept;
+
+	static constexpr uint64_t NoDrainMark = UINT64_MAX;
 };
 
 struct io_loop_state {
@@ -713,7 +720,7 @@ struct io_loop_state {
 		Handler.OnDatagram(socket, from, socket.Spare);
 	}
 
-	// Closing deadlines, and failures asked by other threads.
+	// Closing deadlines, failures asked by other threads, and drains reached.
 	void ServeAttention() {
 		std::vector<std::shared_ptr<connection_impl>> waiting;
 		{
@@ -724,16 +731,25 @@ struct io_loop_state {
 		for (std::shared_ptr<connection_impl>& connection : waiting) {
 			if (connection->IsReported) continue;
 			bool isFailureRequested;
+			bool isCloseRequested;
+			bool isDrained;
 			disconnect_reason reason;
 			uint64_t deadlineUs;
 			{
 				std::scoped_lock lock(connection->Lock);
 				isFailureRequested = connection->IsFailureRequested;
+				isCloseRequested = connection->IsCloseRequested;
+				isDrained = std::exchange(connection->IsDrainPending, false);
 				reason = connection->RequestedReason;
 				deadlineUs = connection->CloseDeadlineUs;
 			}
-			if (isFailureRequested) Fail(*connection, reason, true);
-			else if (nowUs >= deadlineUs) Fail(*connection, disconnect_reason::CLOSED_LOCALLY, true);
+			if (isFailureRequested) {
+				Fail(*connection, reason, true);
+				continue;
+			}
+			if (isDrained) Handler.OnDrained(*connection);
+			if (!isCloseRequested || connection->IsReported) continue;
+			if (nowUs >= deadlineUs) Fail(*connection, disconnect_reason::CLOSED_LOCALLY, true);
 			else NeedAttention(std::move(connection));
 		}
 	}
@@ -899,6 +915,20 @@ void connection_impl::RequestFailureLocked(disconnect_reason reason) noexcept {
 	}
 	catch (...) {
 		// Without memory the request waits for the loop's next look at the connection: its read failing or ending.
+	}
+	Loop->Wake();
+}
+
+void connection_impl::NoteDrainLocked() noexcept {
+	if (DrainMark == NoDrainMark || Queue.QueuedBytes() > DrainMark || Loop == nullptr) return;
+	DrainMark = NoDrainMark;
+	IsDrainPending = true;
+	try {
+		Loop->NeedAttention(shared_from_this());
+	}
+	catch (...) {
+		// Without memory the owner learns it from its next look at the queue.
+		return;
 	}
 	Loop->Wake();
 }
@@ -1132,6 +1162,7 @@ void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD byte
 			connection.Queue.SetInFlight(0, 0);
 			if (isSuccess) {
 				connection.PacketsSent += connection.Queue.Consume(bytes);
+				connection.NoteDrainLocked();
 				connection.WriteLocked();
 			}
 		}
@@ -1450,6 +1481,7 @@ void connection_impl::WriteLocked() noexcept {
 			return;
 		}
 		PacketsSent += Queue.Consume(static_cast<uint64_t>(written));
+		NoteDrainLocked();
 	}
 }
 
@@ -2093,6 +2125,14 @@ void tcp_connection::PauseReceive(bool isPaused) {
 		loop = self.Loop;
 	}
 	if (loop != nullptr) loop->Resumed.push_back(self.shared_from_this());
+}
+
+bool tcp_connection::WatchDrain(uint64_t bytes) noexcept {
+	auto& self = static_cast<detail::connection_impl&>(*this);
+	std::scoped_lock lock(self.Lock);
+	if (self.IsFailed || self.IsFailureRequested || self.Loop == nullptr || self.Queue.QueuedBytes() <= bytes) return false;
+	self.DrainMark = bytes;
+	return true;
 }
 
 const endpoint& tcp_connection::Remote() const noexcept { return static_cast<const detail::connection_impl&>(*this).RemoteAddress; }

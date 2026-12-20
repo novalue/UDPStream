@@ -111,6 +111,8 @@ struct session_entry final : work_item, server_session_host, std::enable_shared_
 	// The newest rate not told to the handler yet (0: none): rates replace each other rather than queue with Events, where
 	// they would hold places of messages.
 	uint64_t PendingRate = 0;
+	// OnBulkReady is due.
+	bool IsBulkReady = false;
 	// Scheduled and not yet found idle by Run: counted in server_state::BusyEntries.
 	bool IsWakePending = false;
 	// The session is over (or never started): the I/O thread removes the entry.
@@ -298,6 +300,7 @@ struct server_state final : io_handler {
 	void OnConnected(const std::shared_ptr<tcp_connection>& connection, tcp_listener* listener) override;
 	void OnPacket(tcp_connection& connection, message& packet) override;
 	void OnDisconnected(tcp_connection& connection, disconnect_reason reason) override;
+	void OnDrained(tcp_connection& connection) override;
 };
 
 // ====================================================================================================================
@@ -332,14 +335,16 @@ bool session_entry::Run() {
 	if (Handshake) RunHandshake();
 
 	uint64_t rate;
+	bool isBulkReady;
 	{
 		std::scoped_lock lock(Lock);
 		Dispatching.swap(Events);
-		// Taken with the events: a CLOSED among them cleared it.
+		// Taken with the events: a CLOSED among them cleared them.
 		rate = std::exchange(PendingRate, 0);
 		if (rate == NotifiedRate) rate = 0;
+		isBulkReady = std::exchange(IsBulkReady, false);
 		// The handler's answers are packed together and sent when it returns.
-		IsCorked = !Dispatching.empty() || rate != 0;
+		IsCorked = !Dispatching.empty() || rate != 0 || isBulkReady;
 	}
 	for (entry_event& event : Dispatching) {
 		switch (event.Type) {
@@ -354,10 +359,11 @@ bool session_entry::Run() {
 		NotifiedRate = rate;
 		Server.Handler.OnRateChanged(Server.Owner, ClientId, rate);
 	}
+	if (isBulkReady) Server.Handler.OnBulkReady(Server.Owner, ClientId);
 
 	const udp_batch::locked_scope sending(Lock, Batch);
 	// With more to run, only the answers: the acknowledgements wait for the next answers.
-	const bool hasMore = !Events.empty() || PendingRate != 0;
+	const bool hasMore = !Events.empty() || PendingRate != 0 || IsBulkReady;
 	if (Session && !IsClosed) {
 		if (!hasMore) Session->Link().FlushAck(NowUs());
 		else Session->Link().Flush(NowUs());
@@ -497,6 +503,7 @@ void session_entry::OnSessionRateChanged(server_session&, uint64_t bytesPerSecon
 void session_entry::OnSessionClosed(server_session&, close_reason reason) {
 	IsClosed = true;
 	PendingRate = 0;
+	IsBulkReady = false;
 	Push(entry_event_type::CLOSED, reason, nullptr);
 }
 
@@ -754,6 +761,15 @@ void server_state::OnDisconnected(tcp_connection& connection, disconnect_reason 
 	ConnectionCount.store(static_cast<uint32_t>(Connections.Size()), std::memory_order_relaxed);
 }
 
+void server_state::OnDrained(tcp_connection& connection) {
+	session_entry* entry = connection.Tag != 0 ? FindOnIo(static_cast<uint32_t>(connection.Tag)) : nullptr;
+	if (!entry || entry->Connection.get() != &connection) return;
+	std::scoped_lock lock(entry->Lock);
+	if (entry->IsClosed || !entry->Session || entry->Session->State() == session_state::CLOSED) return;
+	entry->IsBulkReady = true;
+	entry->Wake();
+}
+
 void server_state::Receive(transport_type transport, const endpoint& from, message& datagram, tcp_connection* connection) {
 	packet_header header;
 	const header_status status = ReadHeader(datagram.Data(), header);
@@ -980,7 +996,8 @@ bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> da
 
 bool server::SendBulk(uint32_t clientId, std::span<const uint8_t> data, bool isFlushed) {
 	if (const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId)) {
-		if (entry->Connection && entry->Connection->Stats().QueuedBytes >= BulkStreamQueueLimit) return false;
+		if (entry->Connection && entry->Connection->Stats().QueuedBytes >= BulkStreamQueueLimit
+			&& entry->Connection->WatchDrain(BulkStreamReadyMark)) return false;
 	}
 	return SendTo(*m_State, clientId, isFlushed, [&](session_link& link, bool isLinkFlushed) {
 		return link.SendReliable(data, NowUs(), isLinkFlushed, true);
