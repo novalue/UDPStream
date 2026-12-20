@@ -287,9 +287,19 @@ int32_t application::FilesPanel(int32_t x, int32_t y, int32_t w) {
 
 	auto folderField = [&](std::string_view label, std::string_view name, std::string& text, bool isUpload, std::string_view tooltip) {
 		const std::string hint = app::PathText(FolderOf(m_Mode, isUpload, true));
-		const rect row = FieldRow(content, label);
+		rect row = FieldRow(content, label);
+		m_Ui.PushId(name);
+		const bool isBrowsing = m_Ui.Button(row.TakeRight(m_Ui.Px(76), m_Ui.Px(6)), "Browse", button_style::NORMAL, !isRunning);
+		m_Ui.PopId();
 		m_Ui.TextField(row, name, text, hint.empty() ? std::string_view("none") : std::string_view(hint), false, !isRunning);
 		if (m_Ui.IsHovered(row)) m_Ui.Tooltip(tooltip);
+		if (!isBrowsing) return;
+		// The dialog opens at the folder used, or the nearest one above it that exists yet.
+		std::filesystem::path start = FolderOf(m_Mode, isUpload);
+		std::error_code error;
+		while (!start.empty() && !std::filesystem::is_directory(start, error) && start.has_relative_path()) start = start.parent_path();
+		std::string picked = m_Ui.Host().PickFolder(isUpload ? "Folder to send from" : "Folder to receive into", app::PathText(start));
+		if (!picked.empty()) text = std::move(picked);
 	};
 	folderField("Send from", "upload_dir", form.UploadDir, true,
 		isServer ? "The clients download the files of this folder, and the server pushes them.\nCreated when missing; empty, the default."

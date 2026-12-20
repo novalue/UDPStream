@@ -9,13 +9,25 @@
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <sys/select.h>
+#include <sys/wait.h>
 
 #include <chrono>
 #include <clocale>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 namespace gui {
+
+// For the shell: between single quotes, each quote closed, escaped and opened again.
+static std::string Quote(const std::string& text) {
+	std::string quoted = "'";
+	for (const char each : text) {
+		if (each == '\'') quoted += "'\\''";
+		else quoted += each;
+	}
+	return quoted + "'";
+}
 
 class x11_window final : public window {
 public:
@@ -149,6 +161,34 @@ public:
 			return text;
 		}
 		return {};
+	}
+
+	std::string PickFolder(const std::string& title, const std::string& start) override {
+		const std::string from = Quote(start.empty() ? std::string("./") : start + "/");
+		const std::string commands[] = {
+			"zenity --file-selection --directory --title=" + Quote(title) + " --filename=" + from + " 2>/dev/null",
+			"kdialog --getexistingdirectory " + from + " --title " + Quote(title) + " 2>/dev/null",
+		};
+		std::string picked;
+		for (const std::string& command : commands) {
+			FILE* pipe = popen(command.c_str(), "r");
+			if (pipe == nullptr) continue;
+			std::string output;
+			char buffer[512];
+			size_t read;
+			while ((read = std::fread(buffer, 1, sizeof(buffer), pipe)) > 0) output.append(buffer, read);
+			const int32_t status = pclose(pipe);
+			// 127: the shell did not find the program, the next one is tried. Anything else: the user answered.
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 127) continue;
+			while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) output.pop_back();
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 0) picked = std::move(output);
+			break;
+		}
+		// The pointer moved while the dialog had it.
+		m_Events.MouseX = m_Events.MouseY = -1;
+		m_Events.IsMouseDown = false;
+		m_Events.HasChanged = true;
+		return picked;
 	}
 
 private:

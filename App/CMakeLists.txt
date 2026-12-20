@@ -47,7 +47,7 @@ set(NVNET_GUI_SOURCES
 	gui/gui_window.h)
 if(WIN32)
 	add_executable(nvnet_gui WIN32 ${NVNET_GUI_SOURCES} gui/gui_window_win32.cpp)
-	target_link_libraries(nvnet_gui PRIVATE user32 gdi32)
+	target_link_libraries(nvnet_gui PRIVATE user32 gdi32 ole32 shell32)
 	if(MSVC)
 		target_compile_options(nvnet_gui PRIVATE /utf-8)
 		target_link_options(nvnet_gui PRIVATE /ENTRY:mainCRTStartup)

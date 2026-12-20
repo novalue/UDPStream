@@ -65,6 +65,9 @@ public:
 	virtual void SetTitle(const std::string& title) = 0;
 	virtual void SetClipboard(const std::string& text) = 0;
 	virtual std::string Clipboard() = 0;
+	// Shows the system's folder dialog over the window, opened at start, until the user answers: the folder picked, UTF-8,
+	// or empty when cancelled or no dialog is available (Linux: zenity or kdialog).
+	virtual std::string PickFolder(const std::string& title, const std::string& start) = 0;
 
 	// Called while Pump cannot return, the user dragging the window's border on Windows: draw and present a frame.
 	std::function<void()> OnResize;

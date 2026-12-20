@@ -18,6 +18,7 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <shobjidl.h>
 
 namespace gui {
 
@@ -158,6 +159,39 @@ public:
 		}
 		CloseClipboard();
 		return text;
+	}
+
+	std::string PickFolder(const std::string& title, const std::string& start) override {
+		const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+		std::string picked;
+		IFileOpenDialog* dialog = nullptr;
+		if (SUCCEEDED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+			FILEOPENDIALOGOPTIONS options = 0;
+			dialog->GetOptions(&options);
+			dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+			dialog->SetTitle(Widen(title).c_str());
+			IShellItem* folder = nullptr;
+			if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(Widen(start).c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+				dialog->SetFolder(folder);
+				folder->Release();
+			}
+			IShellItem* result = nullptr;
+			if (SUCCEEDED(dialog->Show(m_Window)) && SUCCEEDED(dialog->GetResult(&result))) {
+				PWSTR path = nullptr;
+				if (SUCCEEDED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+					picked = Narrow(path);
+					CoTaskMemFree(path);
+				}
+				result->Release();
+			}
+			dialog->Release();
+		}
+		if (SUCCEEDED(initialized)) CoUninitialize();
+		// The pointer moved while the dialog had it.
+		m_Events.MouseX = m_Events.MouseY = -1;
+		m_Events.IsMouseDown = false;
+		m_Events.HasChanged = true;
+		return picked;
 	}
 
 private:
