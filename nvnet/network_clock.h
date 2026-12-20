@@ -4,7 +4,7 @@
 //
 // A packet received tells when the peer sent it (its Timestamp, the peer's clock) and when it arrived (ours): its inbound
 // sample, arrival - sent, is the inbound delay minus the offset (the peer's clock minus ours). A packet the peer reports
-// arrived (FEEDBACK, or the heartbeat echo) gives the outbound sample, the outbound delay plus the offset. Queueing only
+// arrived (FEEDBACK, or the best one since the last heartbeat) gives the outbound sample, the outbound delay plus the offset. Queueing only
 // ever adds to a sample, so each direction keeps its lowest sample per ClockBucketUs over the last ClockBucketCount of
 // them, and fits under them the line closest to them all (the edge of their lower convex hull below their mean time, after
 // Moon, Skelly and Towsley): the direction's baseline and its slope, which is the drift (with opposite signs in the two
@@ -40,6 +40,8 @@ public:
 	void Reset() noexcept;
 	// A packet sent at sentUs (our clock) arrived at peerArrivalUs (the peer's).
 	void AddOutbound(uint64_t sentUs, uint64_t peerArrivalUs) noexcept;
+	// The same, for the packet that took the least of many: it places the line, but tells nothing of the queueing now.
+	void AddOutboundLowest(uint64_t sentUs, uint64_t peerArrivalUs) noexcept;
 	// A packet the peer sent at peerSentUs (its clock) arrived at arrivalUs (ours).
 	void AddInbound(uint64_t peerSentUs, uint64_t arrivalUs) noexcept;
 	const clock_estimate& Estimate() const noexcept { return m_Estimate; }
@@ -49,7 +51,8 @@ private:
 	class direction {
 	public:
 		void Reset() noexcept;
-		void Add(uint64_t timeUs, int64_t sampleUs) noexcept;
+		// isCurrent: a sample as any packet gets, which ExcessUs follows.
+		void Add(uint64_t timeUs, int64_t sampleUs, bool isCurrent = true) noexcept;
 		bool HasLine() const noexcept { return m_HasLine; }
 		bool HasSlope() const noexcept { return m_HasSlope; }
 		double Slope() const noexcept { return m_Slope; }

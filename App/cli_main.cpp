@@ -43,27 +43,32 @@ static void OnInterrupt(int) {
 static constexpr nv::FormatLiteral Usage =
 	"nvnet_cli: a server, a client, or a network impairment proxy\n"
 	"\n"
-	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P]\n"
-	"  nvnet_cli client HOST[:PORT] [--tcp] [--name N] [--password P] [--forget] [traffic]\n"
+	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P] [impairment]\n"
+	"  nvnet_cli client HOST[:PORT] [--tcp] [--name N] [--password P] [--forget] [--report] [traffic] [impairment]\n"
 	"  nvnet_cli proxy LISTEN_PORT SERVER_HOST[:PORT] [impairment]\n"
-	"  nvnet_cli local [--port N] [--tcp] [--password P] [--clients N] [traffic] [impairment]\n"
+	"  nvnet_cli local [--port N] [--tcp] [--password P] [--clients N] [--report] [traffic] [impairment]\n"
 	"\n"
-	"local runs a server, the proxy in front of it and clients through the proxy (UDP) or straight (TCP):\n"
+	"  --report        clients tell the server what they measure; its lines show their losses, echoes and drift\n"
+	"\n"
+	"local runs a server, the proxy in front of it and clients through the proxy, over UDP or TCP:\n"
 	"  --clients N     1 to 64 alike, named NAME-1, NAME-2... with a line for all and the server's for each (1)\n"
 	"\n"
 	"traffic: messages the server echoes back, for delays and losses\n"
 	"  --rate N        messages per second, 0 for none (100)\n"
 	"  --size N        bytes per message, 32 to 65536 (200)\n"
 	"  --type T        raw, audio, video (unreliable) or command (reliable) (raw)\n"
+	"  local takes lists, its clients taking their values in turn: --clients 4 --rate 1000,0 --type raw,command\n"
 	"\n"
 	"impairment: each applies both ways; prefix with up- (to the server) or down- (to the client) for one\n"
-	"  --loss P        percent of datagrams lost\n"
+	"  a server given any runs behind the proxy, which takes its address; a client, through the proxy run here\n"
+	"  --loss P        percent of packets lost (TCP resends them, holding back the ones after)\n"
 	"  --burst N       average run of losses (1: apart)\n"
 	"  --delay MS      added delay\n"
-	"  --jitter MS     random delay up to this, reordering\n"
-	"  --duplicate P   percent of datagrams sent twice\n"
+	"  --jitter MS     random delay up to this, reordering UDP\n"
+	"  --duplicate P   percent of datagrams sent twice (UDP)\n"
 	"  --bandwidth K   kilobits per second through a bottleneck (0: none)\n"
-	"  --queue MS      the bottleneck's queue (100)\n"
+	"  --queue MS      the bottleneck's queue: UDP overflows, TCP's sender waits (100)\n"
+	"  local takes lists, each client with a list then having its own network: --clients 3 --loss 0,5 --up-delay 20,100\n"
 	"\n"
 	"  --duration S    stop after S seconds (otherwise Ctrl+C)\n"
 	"  --quiet         no line per second\n"
@@ -81,9 +86,18 @@ struct options {
 	std::string Name;
 	std::string Password;
 	bool IsForget = false;
+	bool IsReport = false;
 	traffic_config Traffic{ true };
+	// What --rate, --size and --type list: one value each, or for local several, which its clients take in turn.
+	std::vector<double> Rates;
+	std::vector<double> Sizes;
+	std::vector<net::data_type> Types;
 	impairment Up;
 	impairment Down;
+	// The impairment options in the order given, each one value or for local several, which its clients take in turn.
+	std::vector<std::pair<std::string, std::vector<double>>> Impairments;
+	// An impairment option was given: a server or a client goes through the proxy.
+	bool IsImpaired = false;
 	double DurationS = 0;
 	bool IsQuiet = false;
 	// Local only: 0 when not given.
@@ -97,9 +111,46 @@ static bool ParseNumber(std::string_view text, double& value) {
 	return !copy.empty() && end == copy.c_str() + copy.size();
 }
 
-// The impairment options, for both directions or one.
-static bool ParseImpairment(std::string_view name, double value, options& parsed) {
-	impairment* targets[2] = { &parsed.Up, &parsed.Down };
+// "a,b,c": the items in turn, empty ones included.
+static std::vector<std::string_view> SplitList(std::string_view text) {
+	std::vector<std::string_view> items;
+	for (;;) {
+		const size_t comma = text.find(',');
+		items.push_back(text.substr(0, comma));
+		if (comma == std::string_view::npos) return items;
+		text.remove_prefix(comma + 1);
+	}
+}
+
+static bool HasTrafficLists(const options& parsed) {
+	return parsed.Rates.size() > 1 || parsed.Sizes.size() > 1 || parsed.Types.size() > 1;
+}
+
+// The traffic of the client at that index, each list taken in turn.
+static traffic_config TrafficFor(const options& parsed, size_t index) {
+	traffic_config traffic{ true };
+	if (!parsed.Rates.empty()) {
+		const double rate = parsed.Rates[index % parsed.Rates.size()];
+		traffic.IsEnabled = rate >= 1;
+		if (rate >= 1) traffic.Rate = static_cast<uint32_t>(rate);
+	}
+	if (!parsed.Sizes.empty()) traffic.Size = static_cast<uint32_t>(parsed.Sizes[index % parsed.Sizes.size()]);
+	if (!parsed.Types.empty()) traffic.Type = parsed.Types[index % parsed.Types.size()];
+	return traffic;
+}
+
+// An impairment option, for both directions or, prefixed, for one.
+static bool IsImpairmentName(std::string_view name) {
+	if (name.starts_with("up-")) name.remove_prefix(3);
+	else if (name.starts_with("down-")) name.remove_prefix(5);
+	for (const std::string_view known : { "loss", "burst", "delay", "jitter", "duplicate", "bandwidth", "queue" }) {
+		if (name == known) return true;
+	}
+	return false;
+}
+
+static void ApplyImpairment(std::string_view name, double value, impairment& up, impairment& down) {
+	impairment* targets[2] = { &up, &down };
 	size_t first = 0, last = 2;
 	if (name.starts_with("up-")) {
 		name.remove_prefix(3);
@@ -118,21 +169,25 @@ static bool ParseImpairment(std::string_view name, double value, options& parsed
 		else if (name == "duplicate") target.DuplicatePercent = static_cast<float>(value);
 		else if (name == "bandwidth") target.BandwidthKbps = static_cast<uint32_t>(value);
 		else if (name == "queue") target.QueueMs = static_cast<uint32_t>(value);
-		else return false;
 	}
-	return true;
+}
+
+static bool HasImpairmentLists(const options& parsed) {
+	return std::any_of(parsed.Impairments.begin(), parsed.Impairments.end(), [](const auto& option) { return option.second.size() > 1; });
+}
+
+// The impairment of the client at that index, each list taken in turn.
+static client_impairment ImpairmentFor(const options& parsed, size_t index) {
+	client_impairment result;
+	for (const auto& [name, values] : parsed.Impairments) ApplyImpairment(name, values[index % values.size()], result.ToServer, result.ToClient);
+	return result;
 }
 
 static bool TakesValue(std::string_view name) {
 	for (const std::string_view known : { "bind", "name", "password", "type", "port", "rate", "size", "duration", "clients" }) {
 		if (name == known) return true;
 	}
-	if (name.starts_with("up-")) name.remove_prefix(3);
-	else if (name.starts_with("down-")) name.remove_prefix(5);
-	for (const std::string_view known : { "loss", "burst", "delay", "jitter", "duplicate", "bandwidth", "queue" }) {
-		if (name == known) return true;
-	}
-	return false;
+	return IsImpairmentName(name);
 }
 
 static bool ParseOptions(int argc, char** argv, options& parsed, std::string& error) {
@@ -146,6 +201,7 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 		if (name == "udp") parsed.IsUdpOnly = true;
 		else if (name == "tcp") parsed.IsTcp = parsed.IsTcpOnly = true;
 		else if (name == "forget") parsed.IsForget = true;
+		else if (name == "report") parsed.IsReport = true;
 		else if (name == "quiet") parsed.IsQuiet = true;
 		else {
 			if (!TakesValue(name)) {
@@ -163,10 +219,29 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 			else if (name == "name") parsed.Name = text;
 			else if (name == "password") parsed.Password = text;
 			else if (name == "type") {
-				if (!ParseTrafficType(text, parsed.Traffic.Type)) {
-					error = "unknown message type " + std::string(text);
-					return false;
+				parsed.Types.clear();
+				for (const std::string_view item : SplitList(text)) {
+					net::data_type type = net::data_type::RAW;
+					if (!ParseTrafficType(item, type)) {
+						error = "unknown message type " + std::string(item);
+						return false;
+					}
+					parsed.Types.push_back(type);
 				}
+			}
+			else if (name == "rate" || name == "size" || IsImpairmentName(name)) {
+				std::vector<double> list;
+				for (const std::string_view item : SplitList(text)) {
+					double number = 0;
+					if (!ParseNumber(item, number) || number < 0) {
+						error = "--" + std::string(name) + ": " + std::string(item) + " is not a number";
+						return false;
+					}
+					list.push_back(number);
+				}
+				if (name == "rate") parsed.Rates = std::move(list);
+				else if (name == "size") parsed.Sizes = std::move(list);
+				else parsed.Impairments.emplace_back(std::string(name), std::move(list));
 			}
 			else if (!isNumber) {
 				error = "--" + std::string(name) + ": " + std::string(text) + " is not a number";
@@ -179,11 +254,6 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 				}
 				parsed.Port = static_cast<int>(value);
 			}
-			else if (name == "rate") {
-				parsed.Traffic.IsEnabled = value >= 1;
-				parsed.Traffic.Rate = value >= 1 ? static_cast<uint32_t>(value) : parsed.Traffic.Rate;
-			}
-			else if (name == "size") parsed.Traffic.Size = static_cast<uint32_t>(value);
 			else if (name == "duration") parsed.DurationS = value;
 			else if (name == "clients") {
 				if (value < 1 || value > MaxLocalClients || value != static_cast<double>(static_cast<uint32_t>(value))) {
@@ -192,24 +262,34 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 				}
 				parsed.Clients = static_cast<uint32_t>(value);
 			}
-			else if (!ParseImpairment(name, value, parsed)) {
-				error = "unknown option --" + std::string(name);
-				return false;
-			}
 		}
 	}
 	if (parsed.IsUdpOnly && parsed.IsTcpOnly) {
 		error = "--udp and --tcp together: leave both out for both";
 		return false;
 	}
-	if (!parsed.Up.IsValid() || !parsed.Down.IsValid()) {
-		error = "impairment out of range: loss and duplicate 0 to 100, burst at least 1, delays and queue up to 60000 ms";
+	size_t longest = 1;
+	for (const auto& option : parsed.Impairments) longest = (std::max)(longest, option.second.size());
+	for (size_t index = 0; index < longest; ++index) {
+		const client_impairment value = ImpairmentFor(parsed, index);
+		if (!value.ToServer.IsValid() || !value.ToClient.IsValid()) {
+			error = "impairment out of range: loss and duplicate 0 to 100, burst at least 1, delays and queue up to 60000 ms";
+			return false;
+		}
+	}
+	const client_impairment first = ImpairmentFor(parsed, 0);
+	parsed.Up = first.ToServer;
+	parsed.Down = first.ToClient;
+	parsed.IsImpaired = !parsed.Impairments.empty();
+	const bool isRateValid = std::all_of(parsed.Rates.begin(), parsed.Rates.end(), [](double rate) { return rate <= MaxTrafficRate; });
+	const bool isSizeValid = std::all_of(parsed.Sizes.begin(), parsed.Sizes.end(), [](double size) {
+		return size >= MinTrafficSize && size <= MaxTrafficSize;
+	});
+	if (!isRateValid || !isSizeValid) {
+		error = nv::string::Format<"traffic out of range: size %^ to %^, rate up to %^">(MinTrafficSize, MaxTrafficSize, MaxTrafficRate);
 		return false;
 	}
-	if (parsed.Traffic.IsEnabled && !parsed.Traffic.IsValid()) {
-		error = nv::string::Format<"traffic out of range: size 32 to 65536, rate up to %^">(MaxTrafficRate);
-		return false;
-	}
+	parsed.Traffic = TrafficFor(parsed, 0);
 	return true;
 }
 
@@ -399,26 +479,60 @@ static void PrintHost(uint64_t second, host& server, std::vector<peer_info>& pee
 	Print(nv::string::Format<"%^s %^ client%^ | in %^ out %^ | %.0^ msg/s in, %.0^ out\n">(second, peers.size(), peers.size() == 1 ? "" : "s",
 		Rate(value.ReceiveRate), Rate(value.SendRate), value.MessagesReceivedRate, value.MessagesSentRate));
 	for (const peer_info& peer : peers) {
-		Print(nv::string::Format<"    %^ %^ %^ | rtt %.1^ ms | in %^ out %^ | packets lost %.1^\\%\n">(peer.Name, peer.Address.ToString(),
+		nv::string line = nv::string::Format<"    %^ %^ %^ | rtt %.1^ ms | in %^ out %^ | packets lost %.1^\\%">(peer.Name, peer.Address.ToString(),
 			peer.Transport == net::transport_type::UDP ? "UDP" : "TCP", peer.Last.RttMs, Rate(peer.Last.ReceiveRate), Rate(peer.Last.SendRate),
-			peer.Last.LossPercent));
+			peer.Last.LossPercent);
+		if (peer.HasReport) {
+			const sample& report = peer.Report;
+			line.AppendFormat<" | reported: packets lost up %.1^\\%">(report.LossPercent);
+			if (report.Echoes != 0) {
+				line.AppendFormat<", echo p50 %.1^ ms p95 %.1^ ms, messages lost %.1^\\%">(report.EchoP50Ms, report.EchoP95Ms,
+					report.MessageLossPercent);
+			}
+			if (report.HasDrift) line.AppendFormat<", drift %.1^ ppm">(report.DriftPpm);
+		}
+		line += '\n';
+		Print(line);
 	}
 	std::fflush(stdout);
 }
 
-static void PrintProxy(uint64_t second, const proxy& relay, path_counters previous[2]) {
-	nv::string line = nv::string::Format<"%^s proxy %^ client%^">(second, relay.Clients(), relay.Clients() == 1 ? "" : "s");
+// What passed the proxy since previous, both ways: by every entrance, or by one.
+static void AppendProxyCounts(nv::string& line, const proxy& relay, const uint32_t* entrance, path_counters previous[2]) {
 	const char* const names[2] = { "up", "down" };
 	for (int index = 0; index < 2; ++index) {
-		const path_counters now = relay.Counters(static_cast<proxy_direction>(index));
+		const auto direction = static_cast<proxy_direction>(index);
+		const path_counters now = entrance != nullptr ? relay.Counters(direction, *entrance) : relay.Counters(direction);
 		line.AppendFormat<" | %^ %^ in, %^ out (%^), %^ lost, %^ overflowed, %^ duplicated">(names[index], now.Received - previous[index].Received,
 			now.Forwarded - previous[index].Forwarded, Rate(static_cast<double>(now.BytesForwarded - previous[index].BytesForwarded)),
 			now.Lost - previous[index].Lost, now.Overflowed - previous[index].Overflowed, now.Duplicated - previous[index].Duplicated);
 		previous[index] = now;
 	}
 	line += '\n';
+}
+
+static void PrintProxy(uint64_t second, const proxy& relay, path_counters previous[2]) {
+	nv::string line = nv::string::Format<"%^s proxy %^ client%^">(second, relay.Clients(), relay.Clients() == 1 ? "" : "s");
+	AppendProxyCounts(line, relay, nullptr, previous);
 	Print(line);
 	std::fflush(stdout);
+}
+
+static nv::string Describe(const impairment& value) {
+	nv::string text;
+	auto add = [&text](const nv::string& part) {
+		if (text.Size() != 0) text += ", ";
+		text += part;
+	};
+	if (value.LossPercent > 0) {
+		add(value.BurstLength > 1 ? nv::string::Format<"loss %.1^\\% in runs of %.1^">(value.LossPercent, value.BurstLength)
+								  : nv::string::Format<"loss %.1^\\%">(value.LossPercent));
+	}
+	if (value.DelayMs > 0) add(nv::string::Format<"delay %^ ms">(value.DelayMs));
+	if (value.JitterMs > 0) add(nv::string::Format<"jitter %^ ms">(value.JitterMs));
+	if (value.DuplicatePercent > 0) add(nv::string::Format<"duplicate %.1^\\%">(value.DuplicatePercent));
+	if (value.BandwidthKbps > 0) add(nv::string::Format<"bandwidth %^ kbit/s, queue %^ ms">(value.BandwidthKbps, value.QueueMs));
+	return text.Size() == 0 ? nv::string("none") : text;
 }
 
 static host_config MakeHostConfig(const options& parsed, uint16_t defaultPort) {
@@ -441,18 +555,29 @@ static net::crypto::identity_key LoadServerIdentity() {
 
 static int RunServer(const options& parsed) {
 	event_log log;
+	// Before the server: it asks the proxy for its clients' addresses until it stops.
+	proxy front;
 	host server(log);
 	std::string error;
-	if (!server.Start(MakeHostConfig(parsed, DefaultPort), LoadServerIdentity(), error)) {
+	const host_config config = MakeHostConfig(parsed, DefaultPort);
+	const net::crypto::identity_key identity = LoadServerIdentity();
+	const bool isStarted = parsed.IsImpaired ? StartBehindProxy(server, front, config, parsed.Up, parsed.Down, identity, error)
+											 : server.Start(config, identity, error);
+	if (!isStarted) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
+	if (front.IsRunning()) Print(nv::string::Format<"impairment proxy on %^, in front of the server\n">(front.Address().ToString()));
 	runner run(log, parsed);
 	std::vector<peer_info> peers;
+	path_counters counters[2];
 	while (run.Wait()) {
-		if (!parsed.IsQuiet) PrintHost(run.Second(), server, peers);
+		if (parsed.IsQuiet) continue;
+		PrintHost(run.Second(), server, peers);
+		if (front.IsRunning()) PrintProxy(run.Second(), front, counters);
 	}
-	server.Stop();
+	if (front.IsRunning()) StopBehindProxy(server, front);
+	else server.Stop();
 	run.PrintEvents();
 	return 0;
 }
@@ -487,28 +612,38 @@ static int RunClient(const options& parsed) {
 	config.Name = parsed.Name;
 	config.Password = parsed.Password;
 	config.Traffic = parsed.Traffic;
+	config.IsReporting = parsed.IsReport;
 	config.Hosts = &hosts;
 
 	event_log log;
+	proxy front;
 	joiner join(log);
 	std::string error;
-	if (!join.Start(config, error)) {
+	const bool isStarted = parsed.IsImpaired ? JoinThroughProxy(join, front, config, parsed.Up, parsed.Down, error) : join.Start(config, error);
+	if (!isStarted) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
+	}
+	if (front.IsRunning()) {
+		Print(nv::string::Format<"impairment proxy on %^, to %^\n">(front.Address().ToString(), front.Server().ToString()));
 	}
 	runner run(log, parsed);
 	std::vector<sample> samples;
 	traffic_totals previous;
+	path_counters counters[2];
 	while (run.Wait()) {
 		const join_status status = join.Status();
 		if (!parsed.IsQuiet) {
 			join.History(samples);
 			PrintJoin(run.Second(), status, samples, previous);
+			if (front.IsRunning()) PrintProxy(run.Second(), front, counters);
 		}
 		previous = status.Totals;
 		if (status.State == join_state::DISCONNECTED) break;
 	}
-	return FinishJoin(join, run);
+	const int result = FinishJoin(join, run);
+	if (front.IsRunning()) LeaveThroughProxy(join, front);
+	return result;
 }
 
 static int RunProxy(const options& parsed) {
@@ -525,16 +660,17 @@ static int RunProxy(const options& parsed) {
 	}
 	int resolveError = 0;
 	proxy_config config;
-	config.Server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
-	if (!config.Server.IsValid()) {
+	const net::endpoint server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
+	if (!server.IsValid()) {
 		Report(nv::LogLevel::Issue, nv::string::Format<"cannot resolve %^ (error %^)">(host, resolveError));
 		return 1;
 	}
-	config.Listen = net::Resolve(parsed.Bind, static_cast<uint16_t>(listenPort), config.Server.Family, resolveError);
+	config.UdpServer = config.TcpServer = server;
+	config.Listen = net::Resolve(parsed.Bind, static_cast<uint16_t>(listenPort), server.Family, resolveError);
 	if (!config.Listen.IsValid()) {
 		// A server reached over IPv6 is served on IPv6.
 		config.Listen = {};
-		config.Listen.Family = config.Server.Family;
+		config.Listen.Family = server.Family;
 		config.Listen.Port = static_cast<uint16_t>(listenPort);
 	}
 	config.ToServer = parsed.Up;
@@ -546,7 +682,7 @@ static int RunProxy(const options& parsed) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
-	Print(nv::string::Format<"proxy on %^ to %^\n">(relay.Address().ToString(), config.Server.ToString()));
+	Print(nv::string::Format<"proxy on %^ to %^ (UDP and TCP)\n">(relay.Address().ToString(), server.ToString()));
 	event_log log;
 	runner run(log, parsed);
 	path_counters previous[2];
@@ -567,7 +703,14 @@ static int RunLocal(const options& parsed) {
 	config.Host.IsUdp = config.Host.IsTcp = true;
 	if (!parsed.Name.empty()) config.Name = parsed.Name;
 	config.Traffic = parsed.Traffic;
+	config.IsReporting = parsed.IsReport;
 	config.Clients = (std::max)(parsed.Clients, 1u);
+	if (HasTrafficLists(parsed)) {
+		for (uint32_t index = 0; index < config.Clients; ++index) config.ClientTraffic.push_back(TrafficFor(parsed, index));
+	}
+	if (HasImpairmentLists(parsed)) {
+		for (uint32_t index = 0; index < config.Clients; ++index) config.ClientImpairment.push_back(ImpairmentFor(parsed, index));
+	}
 
 	event_log log;
 	local_node node(log);
@@ -576,13 +719,36 @@ static int RunLocal(const options& parsed) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
-	if (node.Proxy.IsRunning()) Print(nv::string::Format<"proxy on %^\n">(node.Proxy.Address().ToString()));
+	if (node.Proxy.IsRunning()) {
+		if (node.Proxy.Entrances() == 1) Print(nv::string::Format<"proxy on %^\n">(node.Proxy.Address().ToString()));
+		else Print(nv::string::Format<"proxy on %^ and %^ more ports, one per client\n">(node.Proxy.Address().ToString(), node.Proxy.Entrances() - 1));
+	}
+	for (size_t index = 0; index < config.ClientImpairment.size() && node.Joins.size() > 1; ++index) {
+		const client_impairment& own = config.ClientImpairment[index];
+		if (own.ToServer == own.ToClient) Print(nv::string::Format<"%^-%^ network, both ways: %^\n">(config.Name, index + 1, Describe(own.ToServer)));
+		else {
+			Print(nv::string::Format<"%^-%^ network, up: %^; down: %^\n">(config.Name, index + 1, Describe(own.ToServer),
+				Describe(own.ToClient)));
+		}
+	}
+	for (size_t index = 0; index < config.ClientTraffic.size() && node.Joins.size() > 1; ++index) {
+		const traffic_config& traffic = config.ClientTraffic[index];
+		if (traffic.IsEnabled) {
+			Print(nv::string::Format<"%^-%^ sends %^ messages of %^ bytes, %^ per second\n">(config.Name, index + 1, TrafficTypeName(traffic.Type),
+				traffic.Size, traffic.Rate));
+		}
+		else {
+			Print(nv::string::Format<"%^-%^ sends no traffic\n">(config.Name, index + 1));
+		}
+	}
 	runner run(log, parsed);
 	const bool isSingle = node.Joins.size() == 1;
 	std::vector<sample> samples;
 	std::vector<traffic_totals> previous(node.Joins.size());
 	std::vector<peer_info> peers;
 	path_counters counters[2];
+	std::vector<std::array<path_counters, 2>> entranceCounters(node.Joins.size());
+	const bool isProxyPerClient = !isSingle && !config.ClientImpairment.empty();
 	while (run.Wait()) {
 		if (parsed.IsQuiet) continue;
 		if (isSingle) {
@@ -595,7 +761,13 @@ static int RunLocal(const options& parsed) {
 			PrintClients(run.Second(), node.Joins, previous);
 			PrintHost(run.Second(), node.Host, peers);
 		}
-		if (node.Proxy.IsRunning()) PrintProxy(run.Second(), node.Proxy, counters);
+		if (!node.Proxy.IsRunning()) continue;
+		PrintProxy(run.Second(), node.Proxy, counters);
+		for (uint32_t index = 0; isProxyPerClient && index < entranceCounters.size(); ++index) {
+			nv::string line = nv::string::Format<"    %^-%^">(config.Name, index + 1);
+			AppendProxyCounts(line, node.Proxy, &index, entranceCounters[index].data());
+			Print(line);
+		}
 	}
 	if (isSingle) {
 		const int result = FinishJoin(*node.Joins[0], run);
@@ -611,7 +783,7 @@ static int RunLocal(const options& parsed) {
 		const join_status status = node.Joins[index]->Status();
 		join_histograms histograms;
 		node.Joins[index]->Histograms(histograms);
-		sum.Traffic = status.Traffic;
+		if (status.Traffic.IsEnabled) sum.Traffic.IsEnabled = true;
 		sum.Totals += status.Totals;
 		merged.RoundTrips.Merge(histograms.RoundTrips);
 		merged.Up.Merge(histograms.Up);
@@ -652,6 +824,10 @@ int main(int argc, char** argv) {
 	}
 	if (parsed.Clients != 0 && mode != "local") {
 		Report(nv::LogLevel::Issue, "--clients is for local");
+		return 2;
+	}
+	if ((HasTrafficLists(parsed) || HasImpairmentLists(parsed)) && mode != "local") {
+		Report(nv::LogLevel::Issue, "lists of values are for local");
 		return 2;
 	}
 	std::signal(SIGINT, OnInterrupt);

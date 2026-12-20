@@ -540,6 +540,7 @@ struct connection_impl final : tcp_connection, std::enable_shared_from_this<conn
 	io_loop_state* Loop;
 	native_socket Socket;
 	const endpoint RemoteAddress;
+	endpoint LocalAddress;
 	const uint32_t SoftLimit;
 	const uint32_t HardLimit;
 	send_queue Queue;
@@ -568,6 +569,12 @@ struct connection_impl final : tcp_connection, std::enable_shared_from_this<conn
 
 	// Loop thread only.
 	bool IsReported = false;
+	bool IsReceivePaused = false;
+#ifdef _WIN32
+	bool IsReceivePosted = false;
+	// The peer closed while paused.
+	bool IsEndPending = false;
+#endif
 	size_t Index = 0;
 	std::atomic<uint64_t> PacketsReceived{ 0 };
 	std::unique_ptr<uint8_t[]> ReadBuffer = std::make_unique<uint8_t[]>(ReadBufferSize);
@@ -594,11 +601,16 @@ struct io_loop_state {
 	bool IsValid = false;
 
 	std::vector<std::unique_ptr<udp_impl>> UdpSockets;
+	// Closed by CloseUdp: freed at the end of a RunOnce, once nothing the system reports can point at them (Windows: the
+	// notification asked for has come).
+	std::vector<std::unique_ptr<udp_impl>> ClosedUdp;
 	std::vector<std::unique_ptr<listener_impl>> Listeners;
 	// The loop's references; a connection leaves at the end of the RunOnce that failed it (Windows: once its operations
 	// completed).
 	std::vector<std::shared_ptr<connection_impl>> Connections;
 	std::vector<std::shared_ptr<connection_impl>> Released;
+	// Resumed by PauseReceive: served at the next RunOnce, so the handler is not called from within itself.
+	std::vector<std::shared_ptr<connection_impl>> Resumed;
 
 	// Connections the loop must look at: closing with a deadline, or failed by another thread. Locked after a
 	// connection's lock, never before.
@@ -660,7 +672,7 @@ struct io_loop_state {
 	bool DeliverPackets(connection_impl& connection) {
 		uint8_t* const buffer = connection.ReadBuffer.get();
 		uint32_t offset = 0;
-		while (connection.ReadUsed - offset >= HeaderSize) {
+		while (!connection.IsReceivePaused && connection.ReadUsed - offset >= HeaderSize) {
 			const uint8_t* const packet = buffer + offset;
 			uint16_t magic;
 			uint16_t payloadSize;
@@ -726,6 +738,31 @@ struct io_loop_state {
 		}
 	}
 
+	void CloseUdp(udp_impl* socket) {
+		const auto found = std::find_if(UdpSockets.begin(), UdpSockets.end(), [&](const std::unique_ptr<udp_impl>& open) { return open.get() == socket; });
+		if (found == UdpSockets.end()) return;
+		{
+#ifdef _WIN32
+			// Against a thread sending; the receives posted end with the socket.
+			std::scoped_lock lock(socket->SendLock);
+#else
+			epoll_ctl(Epoll, EPOLL_CTL_DEL, socket->Socket, nullptr);
+#endif
+			CloseSocket(std::exchange(socket->Socket, InvalidSocket));
+		}
+		ClosedUdp.push_back(std::move(*found));
+		*found = std::move(UdpSockets.back());
+		UdpSockets.pop_back();
+	}
+
+	void ReleaseUdp() {
+#ifdef _WIN32
+		std::erase_if(ClosedUdp, [](const std::unique_ptr<udp_impl>& closed) { return !closed->IsNotifying; });
+#else
+		ClosedUdp.clear();
+#endif
+	}
+
 	void ReleaseConnections() {
 		for (size_t index = 0; index < Released.size();) {
 			connection_impl& connection = *Released[index];
@@ -746,7 +783,24 @@ struct io_loop_state {
 		}
 	}
 
+	// The peer ended its stream.
+	void PeerEnded(connection_impl& connection) {
+		bool isCloseRequested;
+		{
+			std::scoped_lock lock(connection.Lock);
+			isCloseRequested = connection.IsCloseRequested;
+		}
+		Fail(connection, isCloseRequested ? disconnect_reason::CLOSED_LOCALLY : disconnect_reason::CLOSED_BY_PEER, false);
+	}
+
+	void ServeResumed() {
+		std::vector<std::shared_ptr<connection_impl>> resumed;
+		resumed.swap(Resumed);
+		for (std::shared_ptr<connection_impl>& connection : resumed) ResumeReceive(*connection);
+	}
+
 	uint32_t WaitTimeMs(uint32_t maxWaitMs) {
+		if (!Resumed.empty()) return 0;
 		std::scoped_lock lock(AttentionLock);
 		// Closing deadlines are checked at least every 10 ms.
 		return Attention.empty() ? maxWaitMs : (std::min)(maxWaitMs, 10u);
@@ -764,6 +818,7 @@ struct io_loop_state {
 	void ReceiveDatagrams(udp_impl& socket);
 	void AcceptConnections(listener_impl& listener);
 	void ServeConnection(connection_impl& connection, uint32_t events);
+	void ReadConnection(connection_impl& connection);
 	bool Watch(native_socket socket, io_source& source, uint32_t events) noexcept {
 		epoll_event event{};
 		event.events = events;
@@ -771,6 +826,8 @@ struct io_loop_state {
 		return epoll_ctl(Epoll, EPOLL_CTL_ADD, socket, &event) == 0;
 	}
 #endif
+	// Delivers what waits in the read buffer, then reads again.
+	void ResumeReceive(connection_impl& connection);
 };
 
 void io_loop_state::Wake() noexcept {
@@ -929,6 +986,8 @@ void io_loop_state::ReceiveDatagrams(udp_impl& socket) {
 		if (result.Status == 0) {
 			const auto* from = reinterpret_cast<const sockaddr*>(socket.ReceiveArea.Bytes + socket.AddressOffset(slot));
 			DeliverDatagram(socket, FromSockaddr(from), socket.ReceiveArea.Bytes + socket.SlotOffset(slot), result.BytesTransferred);
+			// Closed by the handler.
+			if (socket.Socket == INVALID_SOCKET) return;
 		}
 		socket.Unposted.push_back(slot);
 	}
@@ -958,8 +1017,16 @@ void io_loop_state::PostAccept(accept_operation& accept) {
 	accept.IsPosted = true;
 }
 
+void io_loop_state::ResumeReceive(connection_impl& connection) {
+	// A receive still posted delivers when it completes.
+	if (connection.IsReported || connection.IsReceivePaused || connection.IsReceivePosted) return;
+	if (!DeliverPackets(connection) || connection.IsReceivePaused) return;
+	if (connection.IsEndPending) PeerEnded(connection);
+	else PostReceive(connection);
+}
+
 void io_loop_state::PostReceive(connection_impl& connection) {
-	if (connection.IsReported) return;
+	if (connection.IsReported || connection.IsReceivePaused) return;
 	WSABUF buffer{ ReadBufferSize - connection.ReadUsed, reinterpret_cast<CHAR*>(connection.ReadBuffer.get() + connection.ReadUsed) };
 	connection_operation& receive = connection.ReceiveOperation;
 	receive.Reset();
@@ -976,7 +1043,9 @@ void io_loop_state::PostReceive(connection_impl& connection) {
 		connection.Pending.fetch_sub(1, std::memory_order_relaxed);
 		PendingOperations.fetch_sub(1, std::memory_order_relaxed);
 		Fail(connection, disconnect_reason::RESET, true);
+		return;
 	}
+	connection.IsReceivePosted = true;
 }
 
 void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD bytes) {
@@ -1004,6 +1073,7 @@ void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD byte
 				&local, &localLength, &remote, &remoteLength);
 			SetOption(accepted, IPPROTO_TCP, TCP_NODELAY, 1);
 			auto created = std::make_shared<connection_impl>(this, accepted, FromSockaddr(remote), Config);
+			created->LocalAddress = FromSockaddr(local);
 			created->IsConnected = true;
 			connection_impl& connection = AddConnection(created);
 			Handler.OnConnected(created, &listener);
@@ -1027,6 +1097,7 @@ void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD byte
 			std::scoped_lock lock(connection.Lock);
 			setsockopt(connection.Socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0);
 			SetOption(connection.Socket, IPPROTO_TCP, TCP_NODELAY, 1);
+			connection.LocalAddress = LocalAddressOf(connection.Socket);
 			connection.IsConnected = true;
 			connection.WriteLocked();
 		}
@@ -1037,18 +1108,15 @@ void io_loop_state::Complete(io_operation& operation, bool isSuccess, DWORD byte
 	case operation_kind::TCP_RECEIVE: {
 		connection_impl& connection = *static_cast<connection_operation&>(operation).Connection;
 		connection.Pending.fetch_sub(1, std::memory_order_release);
+		connection.IsReceivePosted = false;
 		if (connection.IsReported) return;
 		if (!isSuccess) {
 			Fail(connection, disconnect_reason::RESET, true);
 			return;
 		}
 		if (bytes == 0) {
-			bool isCloseRequested;
-			{
-				std::scoped_lock lock(connection.Lock);
-				isCloseRequested = connection.IsCloseRequested;
-			}
-			Fail(connection, isCloseRequested ? disconnect_reason::CLOSED_LOCALLY : disconnect_reason::CLOSED_BY_PEER, false);
+			if (connection.IsReceivePaused) connection.IsEndPending = true;
+			else PeerEnded(connection);
 			return;
 		}
 		connection.ReadUsed += bytes;
@@ -1142,6 +1210,7 @@ io_loop::~io_loop() {
 	state.Released.clear();
 	state.Attention.clear();
 	state.UdpSockets.clear();
+	state.ClosedUdp.clear();
 	state.Listeners.clear();
 	if (state.IsWinsockStarted) WSACleanup();
 }
@@ -1267,6 +1336,7 @@ std::shared_ptr<tcp_connection> io_loop::Connect(const endpoint& remote) {
 	}
 
 	auto created = std::make_shared<detail::connection_impl>(&state, handle, remote, state.Config);
+	created->LocalAddress = detail::LocalAddressOf(handle);
 	detail::connection_impl& connection = state.AddConnection(created);
 	length = detail::ToSockaddr(remote, family, address);
 	connection.Pending.fetch_add(1);
@@ -1297,6 +1367,7 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 		}
 		if (state.IsStarving) maxWaitMs = (std::min)(maxWaitMs, 1u);
 	}
+	state.ServeResumed();
 
 	OVERLAPPED_ENTRY entries[64];
 	ULONG count = 0;
@@ -1318,6 +1389,7 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 
 	state.ServeAttention();
 	state.ReleaseConnections();
+	state.ReleaseUdp();
 	return count;
 }
 
@@ -1397,6 +1469,8 @@ void io_loop_state::ReceiveDatagrams(udp_impl& socket) {
 			const uint32_t length = (std::min)(segmentSize, size - offset);
 			DeliverDatagram(socket, from, data + offset, length);
 			offset += length;
+			// Closed by the handler.
+			if (socket.Socket == InvalidSocket) return;
 		} while (offset < size);
 	}
 }
@@ -1412,6 +1486,7 @@ void io_loop_state::AcceptConnections(listener_impl& listener) {
 		}
 		SetOption(accepted, IPPROTO_TCP, TCP_NODELAY, 1);
 		auto created = std::make_shared<connection_impl>(this, accepted, FromSockaddr(reinterpret_cast<const sockaddr*>(&from)), Config);
+		created->LocalAddress = LocalAddressOf(accepted);
 		created->IsConnected = true;
 		if (!Watch(accepted, created->Source, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)) continue;
 		AddConnection(created);
@@ -1445,8 +1520,12 @@ void io_loop_state::ServeConnection(connection_impl& connection, uint32_t events
 	}
 
 	if (!(events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR))) return;
-	// Edge-triggered: read until the socket is empty.
-	for (;;) {
+	ReadConnection(connection);
+}
+
+void io_loop_state::ReadConnection(connection_impl& connection) {
+	// Edge-triggered: read until the socket is empty, or paused.
+	while (!connection.IsReceivePaused) {
 		const ssize_t size = recv(connection.Socket, connection.ReadBuffer.get() + connection.ReadUsed, ReadBufferSize - connection.ReadUsed, 0);
 		if (size > 0) {
 			connection.ReadUsed += static_cast<uint32_t>(size);
@@ -1454,12 +1533,7 @@ void io_loop_state::ServeConnection(connection_impl& connection, uint32_t events
 			continue;
 		}
 		if (size == 0) {
-			bool isCloseRequested;
-			{
-				std::scoped_lock lock(connection.Lock);
-				isCloseRequested = connection.IsCloseRequested;
-			}
-			Fail(connection, isCloseRequested ? disconnect_reason::CLOSED_LOCALLY : disconnect_reason::CLOSED_BY_PEER, false);
+			PeerEnded(connection);
 			return;
 		}
 		if (errno == EINTR) continue;
@@ -1467,6 +1541,11 @@ void io_loop_state::ServeConnection(connection_impl& connection, uint32_t events
 		Fail(connection, disconnect_reason::RESET, true);
 		return;
 	}
+}
+
+void io_loop_state::ResumeReceive(connection_impl& connection) {
+	if (connection.IsReported || connection.IsReceivePaused || !connection.IsConnected) return;
+	if (DeliverPackets(connection)) ReadConnection(connection);
 }
 
 } // namespace detail
@@ -1498,6 +1577,7 @@ io_loop::~io_loop() {
 	state.Released.clear();
 	state.Attention.clear();
 	state.UdpSockets.clear();
+	state.ClosedUdp.clear();
 	state.Listeners.clear();
 	if (state.WakeEvent >= 0) close(state.WakeEvent);
 	if (state.Epoll >= 0) close(state.Epoll);
@@ -1599,12 +1679,17 @@ std::shared_ptr<tcp_connection> io_loop::Connect(const endpoint& remote) {
 		std::scoped_lock lock(connection.Lock);
 		connection.RequestFailureLocked(disconnect_reason::CONNECT_FAILED);
 	}
+	else {
+		std::scoped_lock lock(connection.Lock);
+		connection.LocalAddress = detail::LocalAddressOf(handle);
+	}
 	return created;
 }
 
 uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 	detail::io_loop_state& state = *m_State;
 	if (!state.IsValid) return 0;
+	state.ServeResumed();
 
 	epoll_event events[64];
 	int count = epoll_wait(state.Epoll, events, 64, static_cast<int>(state.WaitTimeMs(maxWaitMs)));
@@ -1632,6 +1717,7 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 
 	state.ServeAttention();
 	state.ReleaseConnections();
+	state.ReleaseUdp();
 	return static_cast<uint32_t>(count);
 }
 #endif
@@ -1639,6 +1725,10 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 // ------------------------------------------------------------------------------------------------------------------
 
 bool io_loop::IsValid() const noexcept { return m_State->IsValid; }
+
+void io_loop::CloseUdp(udp_socket* socket) {
+	if (socket != nullptr) m_State->CloseUdp(static_cast<detail::udp_impl*>(socket));
+}
 
 void io_loop::Wake() noexcept { m_State->Wake(); }
 
@@ -1966,7 +2056,26 @@ bool tcp_connection::IsOpen() const noexcept {
 	return !self.IsFailed && !self.IsCloseRequested && !self.IsFailureRequested && self.Loop != nullptr;
 }
 
+void tcp_connection::PauseReceive(bool isPaused) {
+	auto& self = static_cast<detail::connection_impl&>(*this);
+	if (self.IsReceivePaused == isPaused) return;
+	self.IsReceivePaused = isPaused;
+	if (isPaused || self.IsReported) return;
+	detail::io_loop_state* loop;
+	{
+		std::scoped_lock lock(self.Lock);
+		loop = self.Loop;
+	}
+	if (loop != nullptr) loop->Resumed.push_back(self.shared_from_this());
+}
+
 const endpoint& tcp_connection::Remote() const noexcept { return static_cast<const detail::connection_impl&>(*this).RemoteAddress; }
+
+endpoint tcp_connection::Local() const noexcept {
+	const auto& self = static_cast<const detail::connection_impl&>(*this);
+	std::scoped_lock lock(self.Lock);
+	return self.LocalAddress;
+}
 
 connection_stats tcp_connection::Stats() const noexcept {
 	const auto& self = static_cast<const detail::connection_impl&>(*this);

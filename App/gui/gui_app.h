@@ -48,6 +48,8 @@ struct session_form {
 	int32_t Transport = 0;
 	bool IsUdp = true;
 	bool IsTcp = true;
+	// Server and client: the impairment proxy in front, chosen before starting.
+	bool IsImpaired = false;
 };
 
 // The proxy's counters made rates, sampled here every SampleIntervalUs.
@@ -102,11 +104,24 @@ private:
 	app::joiner* Join() noexcept;
 	app::proxy* Proxy() noexcept;
 	bool HasJoin() const noexcept { return m_Mode == app_mode::LOCAL || m_Mode == app_mode::CLIENT; }
+	// The impairment panels show: the modes with a proxy, server and client when it is chosen.
+	bool HasImpairment() const noexcept;
+	// The proxy relays TCP only: duplicates do not apply.
+	bool IsTcpOnly() const noexcept;
 	// What the statistics show: the server's view of its clients, or a client's own.
 	bool IsServerView() const noexcept { return m_Mode == app_mode::SERVER || (m_Mode == app_mode::LOCAL && m_View == 1); }
 	bool IsClientView() const noexcept { return HasJoin() && !IsServerView(); }
 	nv::string JoinName(size_t index) const;
 	void SelectJoin(size_t index);
+	// Local with several clients, the traffic panel set to the client shown only.
+	bool IsTrafficPerClient() const noexcept { return m_Local != nullptr && m_JoinIds.size() > 1 && !m_IsTrafficShared; }
+	// What the traffic panel changed, to the clients it applies to.
+	void ApplyTraffic();
+	// Local with several clients, the impairment panels set to the client shown only, its proxy entrance.
+	bool IsImpairmentPerClient() const noexcept { return m_Local != nullptr && m_JoinIds.size() > 1 && !m_IsImpairmentShared; }
+	uint32_t ShownEntrance() const noexcept;
+	// m_JoinImpairments from the proxy: the client's own, or the shared one.
+	void LoadJoinImpairment();
 	void SetMode(app_mode mode);
 	void Fetch();
 	void SampleProxy(uint64_t nowUs);
@@ -150,6 +165,8 @@ private:
 	int32_t Histograms(int32_t x, int32_t y, int32_t w);
 	int32_t Tables(int32_t x, int32_t y, int32_t w);
 	int32_t PeersTable(int32_t x, int32_t y, int32_t w);
+	// What the clients that report measure, side by side.
+	int32_t ReportsTable(int32_t x, int32_t y, int32_t w);
 	int32_t TrafficTable(int32_t x, int32_t y, int32_t w);
 	int32_t ProxyTable(int32_t x, int32_t y, int32_t w);
 	void LogView(const rect& area);
@@ -173,7 +190,15 @@ private:
 	bool m_IsRedrawWanted = false;
 	session_form m_Forms[4];
 	app::traffic_config m_Traffic{ true };
+	// Local with several clients: m_Traffic goes to all, or m_JoinTraffic to the one shown.
+	bool m_IsTrafficShared = true;
+	app::traffic_config m_JoinTraffic{ true };
+	// The clients report what they measure to the server.
+	bool m_IsReporting = true;
 	app::impairment m_Impairments[2];
+	// Local with several clients: m_Impairments shared by all, or m_JoinImpairments the one shown's own.
+	bool m_IsImpairmentShared = true;
+	app::impairment m_JoinImpairments[2];
 	bool m_IsTrafficPending = false;
 	app::known_hosts m_KnownHosts;
 
@@ -228,7 +253,7 @@ private:
 	std::shared_ptr<const font_file> m_MonoFile;
 	int32_t m_Tab = 0;
 
-	// --capture FILE SECONDS: the window saved as a bitmap after that long, then closed.
+	// --capture FILE [--capture-after SECONDS]: the window saved as a bitmap after that long, then closed.
 	std::string m_CaptureFile;
 	double m_CaptureSeconds = 0;
 	uint64_t m_RunStartUs = 0;

@@ -97,15 +97,18 @@ void application::LoadSettings() {
 		else if (name == "server.port") m_Forms[1].Port = value;
 		else if (name == "server.udp") m_Forms[1].IsUdp = value != "0";
 		else if (name == "server.tcp") m_Forms[1].IsTcp = value != "0";
+		else if (name == "server.impair") m_Forms[1].IsImpaired = value == "1";
 		else if (name == "client.server") m_Forms[2].Server = value;
 		else if (name == "client.transport") m_Forms[2].Transport = value == "tcp" ? 1 : 0;
 		else if (name == "client.name") m_Forms[2].Name = value;
+		else if (name == "client.impair") m_Forms[2].IsImpaired = value == "1";
 		else if (name == "proxy.listen") m_Forms[3].Listen = value;
 		else if (name == "proxy.server") m_Forms[3].Server = value;
 		else if (name == "traffic.enabled") m_Traffic.IsEnabled = value != "0";
 		else if (name == "traffic.type") app::ParseTrafficType(value, m_Traffic.Type);
 		else if (name == "traffic.size" && isNumber) m_Traffic.Size = std::clamp(number, app::MinTrafficSize, app::MaxTrafficSize);
 		else if (name == "traffic.rate" && isNumber) m_Traffic.Rate = std::clamp(number, 1u, app::MaxTrafficRate);
+		else if (name == "traffic.report") m_IsReporting = value != "0";
 	}
 	if (!m_Forms[1].IsUdp && !m_Forms[1].IsTcp) m_Forms[1].IsUdp = m_Forms[1].IsTcp = true;
 }
@@ -126,15 +129,18 @@ void application::SaveSettings() const {
 	file << "server.port=" << m_Forms[1].Port << '\n';
 	file << "server.udp=" << (m_Forms[1].IsUdp ? 1 : 0) << '\n';
 	file << "server.tcp=" << (m_Forms[1].IsTcp ? 1 : 0) << '\n';
+	file << "server.impair=" << (m_Forms[1].IsImpaired ? 1 : 0) << '\n';
 	file << "client.server=" << m_Forms[2].Server << '\n';
 	file << "client.transport=" << (m_Forms[2].Transport == 1 ? "tcp" : "udp") << '\n';
 	file << "client.name=" << m_Forms[2].Name << '\n';
+	file << "client.impair=" << (m_Forms[2].IsImpaired ? 1 : 0) << '\n';
 	file << "proxy.listen=" << m_Forms[3].Listen << '\n';
 	file << "proxy.server=" << m_Forms[3].Server << '\n';
 	file << "traffic.enabled=" << (m_Traffic.IsEnabled ? 1 : 0) << '\n';
 	file << "traffic.type=" << app::TrafficTypeName(m_Traffic.Type) << '\n';
 	file << "traffic.size=" << m_Traffic.Size << '\n';
 	file << "traffic.rate=" << m_Traffic.Rate << '\n';
+	file << "traffic.report=" << (m_IsReporting ? 1 : 0) << '\n';
 }
 
 bool application::ParseArguments(int argc, char** argv, std::string& error) {
@@ -173,6 +179,8 @@ bool application::ParseArguments(int argc, char** argv, std::string& error) {
 			form.IsTcp = false;
 		}
 		else if (name == "no-traffic") m_Traffic.IsEnabled = false;
+		else if (name == "no-report") m_IsReporting = false;
+		else if (name == "impair") form.IsImpaired = true;
 		else {
 			if (index + 1 >= argc) {
 				error = "--" + std::string(name) + " needs a value";
@@ -241,15 +249,65 @@ nv::string application::JoinName(size_t index) const {
 
 void application::SelectJoin(size_t index) {
 	if (index == m_SelectedJoin) return;
+	// A change still pending goes to the client it was made for.
+	if (m_IsTrafficPending) ApplyTraffic();
 	m_SelectedJoin = index;
+	if (app::joiner* join = Join()) m_JoinTraffic = join->Status().Traffic;
+	LoadJoinImpairment();
 	m_Samples.clear();
 	m_Histograms = {};
 	m_LastFetchUs = 0;
 }
 
+void application::ApplyTraffic() {
+	m_IsTrafficPending = false;
+	if (IsTrafficPerClient()) {
+		if (app::joiner* join = Join()) join->SetTraffic(m_JoinTraffic);
+	}
+	else if (m_Local != nullptr) {
+		for (const std::unique_ptr<app::joiner>& join : m_Local->Joins) join->SetTraffic(m_Traffic);
+	}
+	else if (app::joiner* join = Join()) {
+		join->SetTraffic(m_Traffic);
+	}
+}
+
+uint32_t application::ShownEntrance() const noexcept {
+	if (m_Local == nullptr || m_Local->Joins.empty()) return 0;
+	return static_cast<uint32_t>(std::min(m_SelectedJoin, m_Local->Joins.size() - 1));
+}
+
+void application::LoadJoinImpairment() {
+	if (m_Local == nullptr || !m_Local->Proxy.IsRunning()) return;
+	m_JoinImpairments[0] = m_Local->Proxy.Impairment(app::proxy_direction::TO_SERVER, ShownEntrance());
+	m_JoinImpairments[1] = m_Local->Proxy.Impairment(app::proxy_direction::TO_CLIENT, ShownEntrance());
+}
+
 app::proxy* application::Proxy() noexcept {
 	if (m_Local != nullptr) return m_Local->Proxy.IsRunning() ? &m_Local->Proxy : nullptr;
 	return m_Proxy.get();
+}
+
+bool application::HasImpairment() const noexcept {
+	switch (m_Mode) {
+		case app_mode::LOCAL:
+		case app_mode::PROXY: return true;
+		case app_mode::SERVER:
+		case app_mode::CLIENT: return m_Forms[static_cast<size_t>(m_Mode) - 1].IsImpaired;
+		case app_mode::START: break;
+	}
+	return false;
+}
+
+bool application::IsTcpOnly() const noexcept {
+	switch (m_Mode) {
+		case app_mode::LOCAL:
+		case app_mode::CLIENT: return m_Forms[static_cast<size_t>(m_Mode) - 1].Transport == 1;
+		case app_mode::SERVER: return !m_Forms[1].IsUdp;
+		case app_mode::PROXY:
+		case app_mode::START: break;
+	}
+	return false;
 }
 
 void application::SetMode(app_mode mode) {
@@ -310,6 +368,10 @@ bool application::StartLocal(std::string& error) {
 		return false;
 	}
 	config.Traffic = m_Traffic;
+	config.IsReporting = m_IsReporting;
+	m_JoinTraffic = m_Traffic;
+	m_JoinImpairments[0] = m_Impairments[0];
+	m_JoinImpairments[1] = m_Impairments[1];
 	m_LocalName = config.Name;
 	m_JoinIds.assign(config.Clients, 0);
 	std::string warning;
@@ -342,7 +404,16 @@ bool application::StartServer(std::string& error) {
 	const net::crypto::identity_key identity = LoadServerIdentity(warning);
 	if (!warning.empty()) Note<"warning: %^">(nv::LogLevel::Warning, warning);
 	m_Host = std::make_unique<app::host>(m_Log);
-	if (!m_Host->Start(config, identity, error)) {
+	if (form.IsImpaired) {
+		m_Proxy = std::make_unique<app::proxy>();
+		if (!app::StartBehindProxy(*m_Host, *m_Proxy, config, m_Impairments[0], m_Impairments[1], identity, error)) {
+			m_Host.reset();
+			m_Proxy.reset();
+			return false;
+		}
+		Note<"impairment proxy on %^, in front of the server">(nv::LogLevel::Info, m_Proxy->Address().ToString());
+	}
+	else if (!m_Host->Start(config, identity, error)) {
 		m_Host.reset();
 		return false;
 	}
@@ -361,9 +432,19 @@ bool application::StartClient(std::string& error) {
 	config.Name = Trim(form.Name);
 	config.Password = form.Password;
 	config.Traffic = m_Traffic;
+	config.IsReporting = m_IsReporting;
 	config.Hosts = &m_KnownHosts;
 	m_Join = std::make_unique<app::joiner>(m_Log);
-	if (!m_Join->Start(config, error)) {
+	if (form.IsImpaired) {
+		m_Proxy = std::make_unique<app::proxy>();
+		if (!app::JoinThroughProxy(*m_Join, *m_Proxy, config, m_Impairments[0], m_Impairments[1], error)) {
+			m_Join.reset();
+			m_Proxy.reset();
+			return false;
+		}
+		Note<"impairment proxy on %^, to %^">(nv::LogLevel::Info, m_Proxy->Address().ToString(), m_Proxy->Server().ToString());
+	}
+	else if (!m_Join->Start(config, error)) {
 		m_Join.reset();
 		return false;
 	}
@@ -385,13 +466,14 @@ bool application::StartProxy(std::string& error) {
 	}
 	int resolveError = 0;
 	app::proxy_config config;
-	config.Server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
-	if (!config.Server.IsValid()) {
+	const net::endpoint server = net::Resolve(host, port, net::ip_family::NONE, resolveError);
+	if (!server.IsValid()) {
 		error = nv::string::Format<"cannot resolve %^ (error %^)">(host, resolveError);
 		return false;
 	}
+	config.UdpServer = config.TcpServer = server;
 	config.Listen = {};
-	config.Listen.Family = config.Server.Family;
+	config.Listen.Family = server.Family;
 	config.Listen.Port = listenPort;
 	config.ToServer = m_Impairments[0];
 	config.ToClient = m_Impairments[1];
@@ -400,13 +482,15 @@ bool application::StartProxy(std::string& error) {
 		m_Proxy.reset();
 		return false;
 	}
-	Note<"proxy on %^ to %^">(nv::LogLevel::Info, m_Proxy->Address().ToString(), config.Server.ToString());
+	Note<"proxy on %^ to %^ (UDP and TCP)">(nv::LogLevel::Info, m_Proxy->Address().ToString(), server.ToString());
 	return true;
 }
 
 void application::Stop() {
 	if (IsRunning()) Fetch();
 	const bool wasProxy = m_Proxy != nullptr;
+	if (m_Host != nullptr && m_Proxy != nullptr) app::StopBehindProxy(*m_Host, *m_Proxy);
+	if (m_Join != nullptr && m_Proxy != nullptr) app::LeaveThroughProxy(*m_Join, *m_Proxy);
 	m_Local.reset();
 	m_Join.reset();
 	m_Host.reset();
@@ -581,15 +665,7 @@ bool application::ApplyRequests() {
 		if (IsRunning()) Fetch();
 		isApplied = true;
 	}
-	if (m_IsTrafficPending && !m_Input.IsMouseDown) {
-		m_IsTrafficPending = false;
-		if (m_Local != nullptr) {
-			for (const std::unique_ptr<app::joiner>& join : m_Local->Joins) join->SetTraffic(m_Traffic);
-		}
-		else if (app::joiner* join = Join()) {
-			join->SetTraffic(m_Traffic);
-		}
-	}
+	if (m_IsTrafficPending && !m_Input.IsMouseDown) ApplyTraffic();
 	if (m_IsRedrawWanted) {
 		m_IsRedrawWanted = false;
 		isApplied = true;

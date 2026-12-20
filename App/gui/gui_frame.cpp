@@ -299,7 +299,8 @@ int32_t application::ViewBar(int32_t x, int32_t y, int32_t w) {
 		const size_t current = std::min(m_SelectedJoin, count - 1);
 		if (m_Ui.Button(row.TakeLeft(m_Ui.Px(32), m_Ui.Px(4)), "<", button_style::NORMAL, current > 0)) SelectJoin(current - 1);
 		if (m_Ui.Button(row.TakeLeft(m_Ui.Px(32), m_Ui.Px(12)), ">", button_style::NORMAL, current + 1 < count)) SelectJoin(current + 1);
-		m_Ui.Label(row, nv::string::Format<"%^, %^ of %^: the traffic settings apply to all">(JoinName(current), current + 1, count), colors.Text);
+		m_Ui.Label(row, nv::string::Format<"%^, %^ of %^: the traffic settings apply to %^">(JoinName(current), current + 1, count,
+			m_IsTrafficShared ? "all" : "this one"), colors.Text);
 	}
 	else {
 		m_Ui.Label(row, "The client's view of its link", colors.TextDim);

@@ -52,7 +52,7 @@ static_assert(std::endian::native == std::endian::little, "The wire format is li
 
 // The bytes 'N' 'V' at the start of every datagram.
 inline constexpr uint16_t ProtocolMagic = 'N' | ('V' << 8);
-inline constexpr uint8_t ProtocolVersion = 4;
+inline constexpr uint8_t ProtocolVersion = 5;
 
 // Small enough to cross any IPv4 or IPv6 path without IP fragmentation (IPv6 guarantees 1280 bytes, minus headers).
 inline constexpr uint32_t MaxDatagramSize = 1200;
@@ -288,6 +288,10 @@ struct heartbeat_payload {
 	// now - EchoTimestamp - EchoHoldUs, with no clock synchronisation.
 	uint64_t EchoTimestamp = 0;
 	uint32_t EchoHoldUs = 0;
+	// Of the peer's packets received since the last heartbeat, the one that took the least (arrival - Timestamp): its
+	// Timestamp (the peer's clock) and its arrival (ours), the peer's outbound clock sample. 0 when none arrived.
+	uint64_t BestTimestamp = 0;
+	uint64_t BestArrivalUs = 0;
 };
 
 struct disconnect_payload {
@@ -313,7 +317,7 @@ struct feedback_payload {
 
 static_assert(FrameHeaderSize + sizeof(hello_payload) == MaxPayloadSize);
 static_assert(sizeof(hello_payload) >= sizeof(challenge_payload), "HELLO must not be smaller than its answer");
-static_assert(sizeof(heartbeat_payload) == 17 && sizeof(accept_payload) == 17);
+static_assert(sizeof(heartbeat_payload) == 33 && sizeof(accept_payload) == 17);
 static_assert(sizeof(challenge_payload) == 149 && sizeof(auth_payload) == 57);
 
 // Largest credentials an AUTH carries.

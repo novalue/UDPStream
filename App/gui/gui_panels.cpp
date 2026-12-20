@@ -58,7 +58,7 @@ int32_t application::Paragraph(int32_t x, int32_t y, int32_t w, std::string_view
 int32_t application::ControlPanels(int32_t x, int32_t y, int32_t w, int32_t columns) {
 	std::vector<panel_kind> kinds = { panel_kind::SESSION };
 	if (HasJoin()) kinds.push_back(panel_kind::TRAFFIC);
-	if (m_Mode == app_mode::LOCAL || m_Mode == app_mode::PROXY) {
+	if (HasImpairment()) {
 		kinds.push_back(panel_kind::TO_SERVER);
 		kinds.push_back(panel_kind::TO_CLIENT);
 	}
@@ -97,6 +97,11 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 		m_Ui.TextField(FieldRow(content, label), label, text, hint, isPassword, isEditable);
 		isSubmitted |= m_Ui.WasSubmitted();
 	};
+	auto impairCheckbox = [&](std::string_view label, std::string_view tooltip) {
+		const rect row = content.Row(m_Ui.ControlHeight());
+		m_Ui.Checkbox(row, label, form.IsImpaired, isEditable);
+		if (m_Ui.IsHovered(row)) m_Ui.Tooltip(tooltip);
+	};
 
 	switch (m_Mode) {
 		case app_mode::LOCAL:
@@ -114,6 +119,9 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 			m_Ui.Checkbox(udp, "UDP", form.IsUdp, isEditable);
 			m_Ui.Checkbox(row, "TCP", form.IsTcp, isEditable);
 			field("Password", form.Password, "none", true);
+			impairCheckbox("Impair the network to every client",
+				"The impairment proxy takes the address and port, the server runs behind it on the loopback:\n"
+				"every client gets the same losses, delays and bottleneck, changed while it runs.");
 			break;
 		}
 		case app_mode::CLIENT:
@@ -121,6 +129,9 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 			m_Ui.Choice(FieldRow(content, "Transport"), "transport", Transports, form.Transport, isEditable);
 			field("Name", form.Name, "this computer");
 			field("Password", form.Password, "none", true);
+			impairCheckbox("Impair the network to the server",
+				"The impairment proxy runs on this computer, between the client and the server:\n"
+				"its losses, delays and bottleneck can be changed while it runs.");
 			break;
 		case app_mode::PROXY:
 			field("Listen", form.Listen, "port, 0 for any");
@@ -148,7 +159,9 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 		InfoRow(content, "Identity", app::Fingerprint(server->IdentityKey()), colors.Text);
 	}
 	if (isRunning && relay != nullptr) InfoRow(content, "Proxy", relay->Address().ToString(), colors.Text);
-	if (isRunning && m_Mode == app_mode::PROXY && relay != nullptr) InfoRow(content, "Server", relay->Server().ToString(), colors.Text);
+	if (isRunning && (m_Mode == app_mode::PROXY || m_Mode == app_mode::CLIENT) && relay != nullptr) {
+		InfoRow(content, "Server", relay->Server().ToString(), colors.Text);
+	}
 	if (isRunning) InfoRow(content, "Uptime", uptime, colors.Text);
 	if (isRunning && m_Mode == app_mode::SERVER) InfoRow(content, "Clients", nv::string::From(m_Peers.size()), colors.Text);
 
@@ -160,7 +173,7 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 		const std::string name = isParsed ? app::HostName(host, port) : std::string();
 		const bool isKnown = isParsed && m_KnownHosts.Find(name, known);
 		if (isRunning) {
-			if (m_Status.Address.IsValid()) InfoRow(content, "Address", m_Status.Address.ToString(), colors.Text);
+			if (m_Status.Address.IsValid() && relay == nullptr) InfoRow(content, "Address", m_Status.Address.ToString(), colors.Text);
 			if (m_Status.ClientId != 0) {
 				InfoRow(content, "Identity",
 					app::Fingerprint(m_Status.Identity) + (m_Status.IsFirstContact ? "  (new, remembered)" : "  (known)"),
@@ -190,56 +203,101 @@ int32_t application::SessionPanel(int32_t x, int32_t y, int32_t w) {
 	if (isRunning && relay != nullptr) {
 		if (m_Ui.Button(content.Row(m_Ui.ControlHeight()), "Move the clients (rebind)")) relay->Rebind();
 		if (m_Ui.IsHovered({ content.X, content.Y - m_Ui.ControlHeight() - content.Gap, content.W, m_Ui.ControlHeight() })) {
-			m_Ui.Tooltip("Each client gets a new address at the proxy, as behind a NAT:\nthe sessions must follow it.");
+			m_Ui.Tooltip("Each UDP client gets a new address at the proxy, as behind a NAT:\nthe sessions must follow it.\n"
+				"TCP connections are reset, as a move breaks them:\nthe clients join again.");
 		}
-	}
-	if (m_Mode == app_mode::LOCAL && form.Transport == 1) {
-		content.Y = Paragraph(content.X, content.Y, content.W, "TCP goes straight to the server: the impairment applies to UDP only.",
-						colors.TextDim, m_Fonts.Small) + content.Gap;
 	}
 	return m_Ui.EndPanel(content);
 }
 
 int32_t application::TrafficPanel(int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
-	column content = m_Ui.BeginPanel(x, y, w, "traffic", "Test traffic");
-	bool isChanged = m_Ui.Checkbox(content.Row(m_Ui.ControlHeight()), "Send messages for the server to echo", m_Traffic.IsEnabled);
-	const bool isEnabled = m_Traffic.IsEnabled;
+	const bool isSeveral = m_Local != nullptr && m_JoinIds.size() > 1;
+	const size_t shown = m_JoinIds.empty() ? 0 : std::min(m_SelectedJoin, m_JoinIds.size() - 1);
+	column content = m_Ui.BeginPanel(x, y, w, "traffic",
+		IsTrafficPerClient() ? nv::string::Format<"Test traffic of %^">(JoinName(shown)) : nv::string("Test traffic"));
+	if (isSeveral) {
+		bool isShared = m_IsTrafficShared;
+		if (m_Ui.Checkbox(content.Row(m_Ui.ControlHeight()), "Same traffic for every client", isShared)) {
+			// What is pending goes where it was meant first.
+			if (m_IsTrafficPending) ApplyTraffic();
+			m_IsTrafficShared = isShared;
+			if (isShared) m_IsTrafficPending = true;
+			else if (app::joiner* join = Join()) m_JoinTraffic = join->Status().Traffic;
+		}
+		if (m_Ui.IsHovered({ content.X, content.Y - m_Ui.ControlHeight() - content.Gap, content.W, m_Ui.ControlHeight() })) {
+			m_Ui.Tooltip("Off, the settings below apply to the client shown only:\nchoose it with < and > above the statistics.\n"
+				"On again, every client takes them.");
+		}
+	}
+	app::traffic_config& traffic = IsTrafficPerClient() ? m_JoinTraffic : m_Traffic;
+	bool isChanged = m_Ui.Checkbox(content.Row(m_Ui.ControlHeight()), "Send messages for the server to echo", traffic.IsEnabled);
+	const bool isEnabled = traffic.IsEnabled;
 
 	static constexpr std::string_view Types[] = { "Raw", "Audio", "Video", "Command" };
 	static constexpr net::data_type TypeValues[] = { net::data_type::RAW, net::data_type::AUDIO, net::data_type::VIDEO, net::data_type::COMMAND };
 	int32_t typeIndex = 0;
 	for (int32_t index = 0; index < 4; ++index) {
-		if (TypeValues[index] == m_Traffic.Type) typeIndex = index;
+		if (TypeValues[index] == traffic.Type) typeIndex = index;
 	}
 	if (m_Ui.Choice(FieldRow(content, "Type"), "type", Types, typeIndex, isEnabled)) {
-		m_Traffic.Type = TypeValues[typeIndex];
+		traffic.Type = TypeValues[typeIndex];
 		isChanged = true;
 	}
-	float size = static_cast<float>(m_Traffic.Size);
+	float size = static_cast<float>(traffic.Size);
 	if (SliderRow(content, "Size", size, static_cast<float>(app::MinTrafficSize), static_cast<float>(app::MaxTrafficSize), 0,
-			FormatBytes(m_Traffic.Size), isEnabled)) {
-		m_Traffic.Size = std::clamp(static_cast<uint32_t>(std::lround(size)), app::MinTrafficSize, app::MaxTrafficSize);
+			FormatBytes(traffic.Size), isEnabled)) {
+		traffic.Size = std::clamp(static_cast<uint32_t>(std::lround(size)), app::MinTrafficSize, app::MaxTrafficSize);
 		isChanged = true;
 	}
-	float rate = static_cast<float>(m_Traffic.Rate);
-	if (SliderRow(content, "Rate", rate, 1, static_cast<float>(app::MaxTrafficRate), 0, nv::string::Format<"%^ /s">(m_Traffic.Rate), isEnabled)) {
-		m_Traffic.Rate = std::clamp(static_cast<uint32_t>(std::lround(rate)), 1u, app::MaxTrafficRate);
+	float rate = static_cast<float>(traffic.Rate);
+	if (SliderRow(content, "Rate", rate, 1, static_cast<float>(app::MaxTrafficRate), 0, nv::string::Format<"%^ /s">(traffic.Rate), isEnabled)) {
+		traffic.Rate = std::clamp(static_cast<uint32_t>(std::lround(rate)), 1u, app::MaxTrafficRate);
 		isChanged = true;
 	}
-	InfoRow(content, "Load", isEnabled ? FormatRate(static_cast<double>(m_Traffic.Size) * m_Traffic.Rate) : "none", colors.Text);
+	InfoRow(content, "Load", isEnabled ? FormatRate(static_cast<double>(traffic.Size) * traffic.Rate) : "none", colors.Text);
 	content.Y = Paragraph(content.X, content.Y, content.W, "Raw, Audio and Video are unreliable; Command is reliable and ordered.",
 					colors.TextDim, m_Fonts.Small) + content.Gap;
 	if (isChanged) m_IsTrafficPending = true;
+
+	if (m_Ui.Checkbox(content.Row(m_Ui.ControlHeight()), "Report what the client measures to the server", m_IsReporting)) {
+		if (m_Local != nullptr) {
+			for (const std::unique_ptr<app::joiner>& join : m_Local->Joins) join->SetReporting(m_IsReporting);
+		}
+		else if (app::joiner* join = Join()) {
+			join->SetReporting(m_IsReporting);
+		}
+	}
+	if (m_Ui.IsHovered({ content.X, content.Y - m_Ui.ControlHeight() - content.Gap, content.W, m_Ui.ControlHeight() })) {
+		m_Ui.Tooltip("Once a second: the echo delays, message and packet losses and clock drift\nthe client sees, "
+			"shown by the server for each client.");
+	}
 	return m_Ui.EndPanel(content);
 }
 
 int32_t application::ImpairmentPanel(app::proxy_direction direction, int32_t x, int32_t y, int32_t w) {
 	const theme& colors = m_Ui.Colors();
 	const size_t index = static_cast<size_t>(direction);
-	app::impairment& value = m_Impairments[index];
+	const bool isSeveral = m_Local != nullptr && m_JoinIds.size() > 1;
 	const bool isToServer = direction == app::proxy_direction::TO_SERVER;
-	column content = m_Ui.BeginPanel(x, y, w, isToServer ? "to_server" : "to_client", isToServer ? "Impairment to the server" : "Impairment to the client");
+	const std::string_view title = isToServer ? "Impairment to the server" : "Impairment to the client";
+	column content = m_Ui.BeginPanel(x, y, w, isToServer ? "to_server" : "to_client",
+		IsImpairmentPerClient() ? nv::string::Format<"%^, %^">(title, JoinName(ShownEntrance())) : nv::string(title));
+	if (isSeveral) {
+		bool isShared = m_IsImpairmentShared;
+		if (m_Ui.Checkbox(content.Row(m_Ui.ControlHeight()), "Same network for every client", isShared)) {
+			m_IsImpairmentShared = isShared;
+			if (!isShared) LoadJoinImpairment();
+			else if (app::proxy* relay = Proxy()) {
+				for (uint32_t entrance = 0; entrance < relay->Entrances(); ++entrance) relay->ShareImpairment(entrance);
+			}
+		}
+		if (m_Ui.IsHovered({ content.X, content.Y - m_Ui.ControlHeight() - content.Gap, content.W, m_Ui.ControlHeight() })) {
+			m_Ui.Tooltip("Off, the settings below apply to the client shown only, a network of its own, bottleneck included:\n"
+				"choose it with < and > above the statistics.\nOn again, every client shares one network.");
+		}
+	}
+	app::impairment& value = IsImpairmentPerClient() ? m_JoinImpairments[index] : m_Impairments[index];
 	bool isChanged = false;
 
 	static constexpr std::string_view PresetNames[] = { "None", "Wi-Fi", "Mobile", "Bad" };
@@ -279,8 +337,10 @@ int32_t application::ImpairmentPanel(app::proxy_direction direction, int32_t x, 
 		value.JitterMs = static_cast<uint32_t>(std::lround(jitter));
 		isChanged = true;
 	}
+	const bool isTcpOnly = IsTcpOnly();
 	float duplicate = value.DuplicatePercent;
-	if (SliderRow(content, "Duplicate", duplicate, 0, 50, 3, nv::string::Format<"%.1^ \\%">(value.DuplicatePercent))) {
+	if (SliderRow(content, "Duplicate", duplicate, 0, 50, 3, isTcpOnly ? nv::string("UDP only") : nv::string::Format<"%.1^ \\%">(value.DuplicatePercent),
+			!isTcpOnly)) {
 		value.DuplicatePercent = std::round(duplicate * 10) / 10;
 		isChanged = true;
 	}
@@ -295,11 +355,25 @@ int32_t application::ImpairmentPanel(app::proxy_direction direction, int32_t x, 
 		value.QueueMs = std::max(5u, static_cast<uint32_t>(std::lround(queue)));
 		isChanged = true;
 	}
-	if (m_Mode == app_mode::LOCAL && Form().Transport == 1) {
-		content.Y = Paragraph(content.X, content.Y, content.W, "Not used: TCP does not pass through the proxy.", colors.Warning, m_Fonts.Small) + content.Gap;
+	if (isTcpOnly) {
+		content.Y = Paragraph(content.X, content.Y, content.W,
+						"TCP: packets stay in order, a lost one is resent and holds back the next, a full bottleneck makes the sender wait.",
+						colors.TextDim, m_Fonts.Small) + content.Gap;
 	}
-	if (isChanged) {
-		if (app::proxy* relay = Proxy()) relay->SetImpairment(direction, value);
+	else if (m_Mode == app_mode::PROXY || (m_Mode == app_mode::SERVER && Form().IsTcp)) {
+		content.Y = Paragraph(content.X, content.Y, content.W,
+						"Over TCP: packets stay in order, a lost one is resent and holds back the next, a full bottleneck makes the sender "
+						"wait, and none is duplicated.",
+						colors.TextDim, m_Fonts.Small) + content.Gap;
+	}
+	app::proxy* relay = Proxy();
+	if (IsImpairmentPerClient() && relay != nullptr && !relay->HasOwnImpairment(ShownEntrance())) {
+		content.Y = Paragraph(content.X, content.Y, content.W, "Shares the network of the other clients until changed here.", colors.TextDim,
+						m_Fonts.Small) + content.Gap;
+	}
+	if (isChanged && relay != nullptr) {
+		if (IsImpairmentPerClient()) relay->SetImpairment(ShownEntrance(), m_JoinImpairments[0], m_JoinImpairments[1]);
+		else relay->SetImpairment(direction, value);
 	}
 	return m_Ui.EndPanel(content);
 }

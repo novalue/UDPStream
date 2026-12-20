@@ -32,6 +32,8 @@ struct join_config {
 	std::string Name;
 	std::string Password;
 	traffic_config Traffic;
+	// Send the server a client_report every ReportIntervalUs, so that it shows what this client measures.
+	bool IsReporting = false;
 	// The identity to require, when known otherwise (the unified window knows its own server). Without it, Hosts decides.
 	bool HasIdentity = false;
 	net::crypto::public_key Identity{};
@@ -92,6 +94,8 @@ public:
 
 	// Takes effect at once, the generator's schedule starting over.
 	void SetTraffic(const traffic_config& traffic);
+	// Takes effect at the next report.
+	void SetReporting(bool isReporting) noexcept { m_IsReporting = isReporting; }
 	join_status Status() const;
 	void History(std::vector<sample>& output) const;
 	void Histograms(join_histograms& output) const;
@@ -105,6 +109,7 @@ private:
 	void Run();
 	void Generate(uint64_t nowUs);
 	void TakeSample(uint64_t nowUs);
+	void Report(const sample& value, uint64_t nowUs);
 	void SetState(join_state state);
 
 	nv::logger m_Log;
@@ -115,6 +120,7 @@ private:
 	std::thread m_Thread;
 	std::atomic<bool> m_IsStopping{ false };
 	std::atomic<bool> m_IsClearRequested{ false };
+	std::atomic<bool> m_IsReporting{ false };
 
 	// The thread's.
 	std::unique_ptr<net::client> m_Client;
@@ -126,6 +132,9 @@ private:
 	uint64_t m_TrafficSent = 0;
 	uint64_t m_StartUs = 0;
 	uint64_t m_LastSampleUs = 0;
+	// The samples since the last report.
+	std::vector<sample> m_Unreported;
+	uint64_t m_LastReportUs = 0;
 	bool m_HasOffset = false;
 	bool m_HasJoined = false;
 	int64_t m_OffsetUs = 0;

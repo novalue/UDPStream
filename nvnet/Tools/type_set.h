@@ -38,12 +38,18 @@
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
 #include <intrin.h>
 #endif
-#if defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__)
+// NV_SET_NO_SIMD defined: the hash table searches one slot at a time, as without SSE2 or NEON.
+#if !defined(NV_SET_NO_SIMD) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2) || defined(__SSE2__))
 #define NV_SET_SSE2
+#define NV_SET_GROUP
 #include <emmintrin.h>
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#elif !defined(NV_SET_NO_SIMD) && (defined(_M_ARM64) || (defined(__aarch64__) && defined(__ARM_NEON)))
+#define NV_SET_NEON
+#define NV_SET_GROUP
+#include <arm_neon.h>
 #endif
 
 #ifdef Assert
@@ -571,8 +577,9 @@ inline uint64_t HashBytes(const void* data, size_t length) noexcept {
 //  - a search stops at the first entry closer to its home than the searched key would be,
 //  - adding moves the entries from the new entry's slot up to the next empty slot one slot further,
 //  - removing moves the entries after it that are not at home one slot back.
-// Comparing the words first means keys are almost only compared when they are equal. With SSE2 a search checks 4 words
-// at once; measured against one at a time, lookups at high load and of string keys are about 2x faster.
+// Comparing the words first means keys are almost only compared when they are equal. With SSE2 (x86) or NEON (ARM64) a
+// search checks 4 words at once; with SSE2, measured against one at a time, lookups at high load and of string keys are
+// about 2x faster. 4 words at once in plain code was measured slower than one at a time: other CPUs search one at a time.
 template <class Entry, class KeyType, class KeyAccess>
 class HashTable {
 private:
@@ -725,7 +732,7 @@ private:
 	uint32_t DistanceFromHome(uint32_t slot, uint32_t word) const noexcept { return (slot - HomeOf(word)) & (SlotCount - 1); }
 	Position PositionAt(uint32_t slot) const noexcept { return { Entries + slot, HashWords + slot, HashWords + SlotCount }; }
 
-#ifdef NV_SET_SSE2
+#ifdef NV_SET_GROUP
 	static uint32_t LowestSetBit(uint32_t mask) noexcept {
 #ifdef _MSC_VER
 		unsigned long index;
@@ -735,28 +742,62 @@ private:
 		return static_cast<uint32_t>(__builtin_ctz(mask));
 #endif
 	}
+
+	// The words of 4 slots from 'slot', and masks of them, bit i for slot + i.
+#ifdef NV_SET_SSE2
+	using word_group = __m128i;
+
+	word_group LoadGroup(uint32_t slot) const noexcept { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(HashWords + slot)); }
+
+	static uint32_t MaskOf(__m128i lanes) noexcept { return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(lanes))); }
+
+	static uint32_t MatchMask(word_group words, uint32_t word) noexcept {
+		return MaskOf(_mm_cmpeq_epi32(words, _mm_set1_epi32(static_cast<int>(word))));
+	}
+
+	uint32_t StopMask(word_group words, uint32_t slot) const noexcept {
+		const __m128i lanes = _mm_setr_epi32(0, 1, 2, 3);
+		const __m128i homes = _mm_srl_epi32(words, _mm_cvtsi32_si128(static_cast<int>(HomeShift)));
+		const __m128i distances = _mm_and_si128(_mm_sub_epi32(_mm_add_epi32(_mm_set1_epi32(static_cast<int>(slot)), lanes), homes), _mm_set1_epi32(static_cast<int>(SlotCount - 1)));
+		return MaskOf(_mm_or_si128(_mm_cmpeq_epi32(words, _mm_setzero_si128()), _mm_cmplt_epi32(distances, lanes)));
+	}
+#else
+	using word_group = uint32x4_t;
+
+	word_group LoadGroup(uint32_t slot) const noexcept { return vld1q_u32(HashWords + slot); }
+
+	static uint32_t MaskOf(uint32x4_t lanes) noexcept {
+		static constexpr uint32_t Bits[4] = { 1, 2, 4, 8 };
+		return vaddvq_u32(vandq_u32(lanes, vld1q_u32(Bits)));
+	}
+
+	static uint32_t MatchMask(word_group words, uint32_t word) noexcept { return MaskOf(vceqq_u32(words, vdupq_n_u32(word))); }
+
+	uint32_t StopMask(word_group words, uint32_t slot) const noexcept {
+		static constexpr uint32_t Lanes[4] = { 0, 1, 2, 3 };
+		const uint32x4_t lanes = vld1q_u32(Lanes);
+		const uint32x4_t homes = vshlq_u32(words, vdupq_n_s32(-static_cast<int32_t>(HomeShift)));
+		const uint32x4_t distances = vandq_u32(vsubq_u32(vaddq_u32(vdupq_n_u32(slot), lanes), homes), vdupq_n_u32(SlotCount - 1));
+		return MaskOf(vorrq_u32(vceqzq_u32(words), vcltq_u32(distances, lanes)));
+	}
+#endif
 #endif
 
 	// The slot of the entry with the key, or the slot where it would be added: an empty slot, or the first entry closer
 	// to its home than the key would be. The table must have slots.
-	// With SSE2 the first 4 slots are checked at once: first the words equal to the key's, then where the search stops.
-	// No equal word can come after a stop, since along a run of entries the distance from home grows by at most 1.
+	// With SSE2 or NEON the first 4 slots are checked at once: first the words equal to the key's, then where the search
+	// stops. No equal word can come after a stop, since along a run of entries the distance from home grows by at most 1.
 	SearchResult Search(const KeyType& key, uint32_t word) const {
 		uint32_t slot = HomeOf(word);
 		uint32_t distance = 0;
-#ifdef NV_SET_SSE2
+#ifdef NV_SET_GROUP
 		if (slot + 4 <= SlotCount) {
-			const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(HashWords + slot));
-			uint32_t matches = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(words, _mm_set1_epi32(static_cast<int>(word))))));
-			for (; matches != 0; matches &= matches - 1) {
+			const word_group words = LoadGroup(slot);
+			for (uint32_t matches = MatchMask(words, word); matches != 0; matches &= matches - 1) {
 				const uint32_t matchSlot = slot + LowestSetBit(matches);
 				if (key == KeyAccess::Of(Entries[matchSlot])) return { matchSlot, true };
 			}
-			const __m128i lanes = _mm_setr_epi32(0, 1, 2, 3);
-			const __m128i homes = _mm_srl_epi32(words, _mm_cvtsi32_si128(static_cast<int>(HomeShift)));
-			const __m128i distances = _mm_and_si128(_mm_sub_epi32(_mm_add_epi32(_mm_set1_epi32(static_cast<int>(slot)), lanes), homes), _mm_set1_epi32(static_cast<int>(SlotCount - 1)));
-			const __m128i stops = _mm_or_si128(_mm_cmpeq_epi32(words, _mm_setzero_si128()), _mm_cmplt_epi32(distances, lanes));
-			const uint32_t stopMask = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(stops)));
+			const uint32_t stopMask = StopMask(words, slot);
 			if (stopMask != 0) return { slot + LowestSetBit(stopMask), false };
 			slot = NextSlot(slot + 3);
 			distance = 4;

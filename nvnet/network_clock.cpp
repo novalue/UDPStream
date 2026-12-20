@@ -16,6 +16,11 @@ void clock_estimator::AddOutbound(uint64_t sentUs, uint64_t peerArrivalUs) noexc
 	Update(sentUs);
 }
 
+void clock_estimator::AddOutboundLowest(uint64_t sentUs, uint64_t peerArrivalUs) noexcept {
+	m_Outbound.Add(sentUs, static_cast<int64_t>(peerArrivalUs - sentUs), false);
+	Update(sentUs);
+}
+
 void clock_estimator::AddInbound(uint64_t peerSentUs, uint64_t arrivalUs) noexcept {
 	m_Inbound.Add(arrivalUs, static_cast<int64_t>(arrivalUs - peerSentUs));
 	Update(arrivalUs);
@@ -42,7 +47,7 @@ void clock_estimator::direction::Reset() noexcept {
 	*this = direction{};
 }
 
-void clock_estimator::direction::Add(uint64_t timeUs, int64_t sampleUs) noexcept {
+void clock_estimator::direction::Add(uint64_t timeUs, int64_t sampleUs, bool isCurrent) noexcept {
 	uint64_t index = m_NewestIndex;
 	bool isNewBucket = false;
 	if (!m_HasSample || timeUs < m_NewestStartUs || timeUs - m_NewestStartUs >= ClockBucketUs) {
@@ -66,6 +71,7 @@ void clock_estimator::direction::Add(uint64_t timeUs, int64_t sampleUs) noexcept
 		slot.SampleUs = sampleUs;
 	}
 	if (isNewBucket || !m_HasLine) Fit();
+	if (!isCurrent) return;
 
 	const double excess = static_cast<double>((std::max)(sampleUs - LineAt(timeUs), int64_t{ 0 }));
 	m_ExcessUs += (excess - m_ExcessUs) / 8;

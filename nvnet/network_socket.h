@@ -191,8 +191,14 @@ public:
 	// Otherwise it is reset now. OnDisconnected(CLOSED_LOCALLY) follows on the loop thread, unless it was already closed.
 	void Close(bool flush) noexcept;
 	bool IsOpen() const noexcept;
+	// Loop thread only. Paused, the connection reads nothing more: what the peer sends fills the system's buffers, then backs
+	// up into the peer's own queue, as a slow reader makes it. Packets read already wait too, and the peer closing is
+	// reported once resumed.
+	void PauseReceive(bool isPaused);
 
 	const endpoint& Remote() const noexcept;
+	// The address it is bound to. A connection made by Connect may show only its port until OnConnected.
+	endpoint Local() const noexcept;
 	connection_stats Stats() const noexcept;
 
 	// Free for the owner, read and written on the loop thread: the server keeps the session's ClientId there.
@@ -238,6 +244,9 @@ public:
 
 	// An IPv6 address of all zeros ("::") also receives IPv4. Null on failure: see LastError.
 	udp_socket* OpenUdp(const endpoint& local);
+	// Loop thread, the handler included: closes a socket OpenUdp gave. What it received and did not deliver yet is lost. No
+	// thread may use it after.
+	void CloseUdp(udp_socket* socket);
 	tcp_listener* Listen(const endpoint& local);
 	// OnConnected or OnDisconnected(CONNECT_FAILED) follows. Packets may be sent right away: they wait in the queue.
 	// Null when the socket could not even be created.

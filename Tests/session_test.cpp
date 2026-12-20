@@ -197,6 +197,12 @@ struct direction {
 	double Duplicate = 0;
 	uint64_t LatencyUs = 0;
 	uint64_t JitterUs = 0;  // also reorders
+	// Jitter in multiples of this: a step's, so that a packet never arrives a whole step faster than the others because it
+	// drew a jitter of exactly 0 (between steps, a packet arrives at the next one).
+	uint64_t JitterStepUs = 1;
+	// As TCP delivers: a packet never passes the one before it, it waits behind it.
+	bool IsInOrder = false;
+	uint64_t LastDeliverUs = 0;
 	// A bottleneck: bytes per second, and the bytes its queue holds before dropping (0: none).
 	uint64_t Bandwidth = 0;
 	uint64_t QueueLimit = 0;
@@ -250,8 +256,13 @@ struct simulation {
 			}
 			const int copies = Draw() < path.Duplicate ? 2 : 1;
 			for (int copy = 0; copy < copies; ++copy) {
-				const uint64_t jitter = path.JitterUs ? Random() % path.JitterUs : 0;
-				path.Queue.push_back({ leaveUs + path.LatencyUs + jitter, bytes });
+				const uint64_t jitter = path.JitterUs ? Random() % (path.JitterUs / path.JitterStepUs) * path.JitterStepUs : 0;
+				uint64_t deliverUs = leaveUs + path.LatencyUs + jitter;
+				if (path.IsInOrder) {
+					deliverUs = (std::max)(deliverUs, path.LastDeliverUs);
+					path.LastDeliverUs = deliverUs;
+				}
+				path.Queue.push_back({ deliverUs, bytes });
 			}
 		}
 		outbox.clear();
@@ -1944,19 +1955,28 @@ static void TestClockEstimator() {
 }
 
 // The client's clock is 250 ms ahead and runs 40 ppm faster: each side's estimate of the other's, over UDP with more
-// queueing towards the server, and over TCP from the heartbeats alone.
+// queueing towards the server, over TCP without queueing, and over TCP with the same queueing, delivered in order.
 static void TestPeerClock() {
 	std::printf("peer clock: offset, drift and one-way delays between two links\n");
-	for (const transport_type transport : { transport_type::UDP, transport_type::TCP }) {
-		const bool isUdp = transport == transport_type::UDP;
-		simulation sim({}, transport);
+	struct peer_clock_case {
+		transport_type Transport;
+		bool IsJittered;
+		const char* Name;
+	};
+	static constexpr peer_clock_case Cases[] = { { transport_type::UDP, true, "UDP" }, { transport_type::TCP, false, "TCP" },
+		{ transport_type::TCP, true, "TCP, jitter" } };
+	for (const peer_clock_case& test : Cases) {
+		const bool isUdp = test.Transport == transport_type::UDP;
+		simulation sim({}, test.Transport);
 		sim.ClientOffsetUs = 250'000;
 		sim.ClientDriftPpm = 40;
 		sim.Client.Open(7, 0xABCD1234, g_Keys, sim.ClientNowUs());
 		sim.ToServer.LatencyUs = sim.ToClient.LatencyUs = 3000;
-		if (isUdp) {
+		if (test.IsJittered) {
 			sim.ToServer.JitterUs = 20'000;
 			sim.ToClient.JitterUs = 2000;
+			sim.ToServer.IsInOrder = sim.ToClient.IsInOrder = !isUdp;
+			sim.ToServer.JitterStepUs = sim.ToClient.JitterStepUs = 1000;
 		}
 		const std::vector<uint8_t> data = Pattern(200, 1);
 		for (int step = 0; step < 70'000; ++step) {
@@ -1965,6 +1985,8 @@ static void TestPeerClock() {
 				sim.Client.Send(data_type::RAW, data, sim.ClientNowUs());
 				sim.ServerHost.Delivered.clear();
 				sim.ClientHost.Delivered.clear();
+				// Leaving at their Timestamp, as the heartbeats do: not a step later.
+				sim.Pump();
 			}
 			sim.Step(1000);
 		}
@@ -1972,23 +1994,55 @@ static void TestPeerClock() {
 		const clock_estimate& client = sim.Client.Stats().PeerClock;
 		const int64_t offsetUs = static_cast<int64_t>(sim.ClientNowUs() - sim.NowUs);
 		std::printf("  %s: true offset %+lld us; server sees %+lld us, %+.2f ppm, out %llu us, in %llu us; client sees %+lld us, "
-			"%+.2f ppm, out %llu us, in %llu us\n", isUdp ? "UDP" : "TCP", static_cast<long long>(offsetUs),
+			"%+.2f ppm, out %llu us, in %llu us\n", test.Name, static_cast<long long>(offsetUs),
 			static_cast<long long>(server.OffsetUs), server.DriftPpm, static_cast<unsigned long long>(server.OutboundDelayUs),
 			static_cast<unsigned long long>(server.InboundDelayUs), static_cast<long long>(client.OffsetUs), client.DriftPpm,
 			static_cast<unsigned long long>(client.OutboundDelayUs), static_cast<unsigned long long>(client.InboundDelayUs));
 		CHECK(server.HasDrift && client.HasDrift);
-		CHECK(std::abs(server.DriftPpm - 40) < 2 && std::abs(client.DriftPpm + 40) < 2);
-		// A packet with jitter arrives at the next 1 ms step: drawn among 20'000 values, the jitter towards the server is
-		// never 0, so that direction's minimum is 1 ms longer, and the even split puts the offset half of it off.
-		const int64_t asymmetryUs = isUdp ? 500 : 0;
-		CHECK(std::llabs(server.OffsetUs - (offsetUs - asymmetryUs)) < 200 && std::llabs(client.OffsetUs + (offsetUs - asymmetryUs)) < 200);
+		CHECK(std::abs(server.DriftPpm - 40) < 0.5 && std::abs(client.DriftPpm + 40) < 0.5);
+		CHECK(std::llabs(server.OffsetUs - offsetUs) < 200 && std::llabs(client.OffsetUs + offsetUs) < 200);
 		for (const clock_estimate* estimate : { &server, &client }) {
 			CHECK(estimate->OutboundDelayUs >= 2500 && estimate->OutboundDelayUs < 30'000);
 			CHECK(estimate->InboundDelayUs >= 2500 && estimate->InboundDelayUs < 30'000);
 		}
 		// The client's packets queue longer: both sides see it on that direction.
-		if (isUdp) CHECK(server.InboundDelayUs > server.OutboundDelayUs + 4000 && client.OutboundDelayUs > client.InboundDelayUs + 4000);
+		if (test.IsJittered) CHECK(server.InboundDelayUs > server.OutboundDelayUs + 4000 && client.OutboundDelayUs > client.InboundDelayUs + 4000);
 	}
+}
+
+// A busy loop takes its time, then reads datagrams stamped later: its heartbeat can answer an echo received after its
+// own time. Held 0 then, not a wrapped 71 minutes that would put the peer's clock 35 minutes off.
+static void TestEchoReceivedLater() {
+	std::printf("peer clock: an echo received after the time the answer is sent\n");
+	simulation sim;
+	// A clock past 2^32 us, as one counting from boot after 71 minutes.
+	sim.NowUs = 10'000'000'000;
+	sim.Server.Open(7, 0xABCD1234, g_Keys, sim.NowUs);
+	sim.Client.Open(7, 0xABCD1234, g_Keys, sim.NowUs);
+	const std::vector<uint8_t> data = Pattern(200, 1);
+	// Read half a step late at first, which sets the server's heartbeats a step after the client's; then a step and a
+	// half: the client's heartbeat is read after the server's time for its own.
+	constexpr uint64_t ReadLaterUs = 1500;
+	for (int step = 0; step < 20'000; ++step) {
+		if (step % 10 == 0) {
+			sim.Server.Send(data_type::RAW, data, sim.NowUs);
+			sim.Client.Send(data_type::RAW, data, sim.NowUs);
+		}
+		sim.Server.Tick(sim.NowUs);
+		sim.Client.Tick(sim.NowUs);
+		sim.Post(sim.ServerHost.Outbox, sim.ToClient);
+		sim.Post(sim.ClientHost.Outbox, sim.ToServer);
+		sim.Arrive(sim.ToClient, sim.Client, sim.ClientStatuses, sim.NowUs);
+		sim.Arrive(sim.ToServer, sim.Server, sim.ServerStatuses, sim.NowUs + (step < 100 ? 500 : ReadLaterUs));
+		sim.ServerHost.Delivered.clear();
+		sim.ClientHost.Delivered.clear();
+		sim.NowUs += 1000;
+	}
+	const clock_estimate& client = sim.Client.Stats().PeerClock;
+	std::printf("  client sees the server %+lld us ahead, RTT %llu us\n", static_cast<long long>(client.OffsetUs),
+		static_cast<unsigned long long>(sim.Client.RttUs()));
+	CHECK(client.HasOffset && std::llabs(client.OffsetUs) <= static_cast<int64_t>(ReadLaterUs));
+	CHECK(sim.Client.RttUs() <= 2 * ReadLaterUs);
 }
 
 int main() {
@@ -2017,6 +2071,7 @@ int main() {
 	TestStartup();
 	TestClockEstimator();
 	TestPeerClock();
+	TestEchoReceivedLater();
 	std::printf(g_Failures == 0 ? "ALL PASSED\n" : "%d FAILURES\n", g_Failures);
 	return g_Failures == 0 ? 0 : 1;
 }

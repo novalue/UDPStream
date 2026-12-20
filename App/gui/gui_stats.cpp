@@ -159,7 +159,7 @@ int32_t application::Graphs(int32_t x, int32_t y, int32_t w) {
 		graphs.push_back({ "Clock offset", &data.Times, { { "Peer minus local", tint[7], &data.Offset } }, options("ms", value_kind::NUMBER, 3, false) });
 		graphs.push_back({ "Clock drift", &data.Times, { { "Drift", tint[3], &data.Drift } }, options("ppm", value_kind::NUMBER, 1, false) });
 	}
-	if (m_Mode == app_mode::PROXY || (m_Mode == app_mode::LOCAL && !data.ProxyTimes.empty())) {
+	if (m_Mode == app_mode::PROXY || !data.ProxyTimes.empty()) {
 		graphs.push_back({ "Proxy throughput", &data.ProxyTimes,
 			{ { "To the server", tint[1], &data.ProxyRate[0] }, { "To the client", tint[2], &data.ProxyRate[1] } },
 			options("", value_kind::RATE, 1) });
@@ -224,8 +224,12 @@ int32_t application::Tables(int32_t x, int32_t y, int32_t w) {
 		y = end + gap;
 	};
 	if (IsClientView()) next(TrafficTable(x, y, w));
-	if (m_Mode == app_mode::PROXY || (m_Mode == app_mode::LOCAL && Proxy() != nullptr)) next(ProxyTable(x, y, w));
+	if (m_Mode == app_mode::PROXY || Proxy() != nullptr) next(ProxyTable(x, y, w));
 	if (m_Mode == app_mode::SERVER || m_Mode == app_mode::LOCAL) next(PeersTable(x, y, w));
+	if ((m_Mode == app_mode::SERVER || m_Mode == app_mode::LOCAL)
+		&& std::any_of(m_Peers.begin(), m_Peers.end(), [](const app::peer_info& peer) { return peer.HasReport; })) {
+		next(ReportsTable(x, y, w));
+	}
 	return bottom;
 }
 
@@ -333,6 +337,41 @@ int32_t application::PeersTable(int32_t x, int32_t y, int32_t w) {
 		Cells(m_Ui, row, cells, Weights, colors.Text, m_Fonts.Text);
 		if (m_Ui.Button(kick, "Kick", button_style::FLAT)) Host()->Kick(peer.ClientId);
 		m_Ui.PopId();
+	}
+	return area.Bottom();
+}
+
+int32_t application::ReportsTable(int32_t x, int32_t y, int32_t w) {
+	const theme& colors = m_Ui.Colors();
+	const int32_t rowHeight = m_Ui.Px(28);
+	const int32_t rows = static_cast<int32_t>(m_Peers.size());
+	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + (rows + 1) * rowHeight };
+	rect content = m_Ui.Panel(area, "What the clients measure");
+	static constexpr float Weights[] = { 1.6f, 1.1f, 1.1f, 1.1f, 1.1f, 1.1f, 1, 1.2f, 1.1f };
+	const nv::string header[] = { "Name", "Round trip", "Echo p50", "Echo p95", "One way up", "One way down", "Loss up", "Messages lost",
+		"Drift" };
+	Cells(m_Ui, content.TakeTop(rowHeight), header, Weights, colors.TextDim, m_Fonts.Small);
+	float weightSum = 0;
+	for (float weight : Weights) weightSum += weight;
+	const nv::string none = "\xE2\x80\x94";
+	for (const app::peer_info& peer : m_Peers) {
+		const rect row = content.TakeTop(rowHeight);
+		const nv::string name = peer.Name.empty() ? nv::string::Format<"#%^">(peer.ClientId) : nv::string(peer.Name);
+		if (!peer.HasReport) {
+			rect rest = row;
+			const rect first = rest.TakeLeft(static_cast<int32_t>(static_cast<float>(row.W) * Weights[0] / weightSum));
+			m_Canvas.Text(m_Fonts.Text, first.Shrink(m_Ui.Px(6), 0), name, colors.Text);
+			m_Canvas.Text(m_Fonts.Text, rest.Shrink(m_Ui.Px(6), 0), "not reported", colors.TextDim);
+			continue;
+		}
+		const app::sample& report = peer.Report;
+		const bool hasEcho = report.Echoes != 0;
+		const nv::string cells[] = { name, Milliseconds(report.RttMs), hasEcho ? Milliseconds(report.EchoP50Ms) : none,
+			hasEcho ? Milliseconds(report.EchoP95Ms) : none, report.HasClock ? Milliseconds(report.OutboundDelayMs) : none,
+			report.HasClock ? Milliseconds(report.InboundDelayMs) : none, nv::string::Format<"%.1^ \\%">(report.LossPercent),
+			hasEcho || report.MessageLossPercent != 0 ? nv::string::Format<"%.1^ \\%">(report.MessageLossPercent) : none,
+			report.HasDrift ? nv::string::Format<"%^%.1^ ppm">(PlusSign(report.DriftPpm), report.DriftPpm) : none };
+		Cells(m_Ui, row, cells, Weights, colors.Text, m_Fonts.Text);
 	}
 	return area.Bottom();
 }

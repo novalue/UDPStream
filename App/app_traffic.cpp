@@ -33,6 +33,66 @@ bool StampEcho(std::span<uint8_t> data, uint64_t nowUs) noexcept {
 	return true;
 }
 
+client_report MakeReport(const sample& value) noexcept {
+	client_report report;
+	report.Flags = static_cast<uint16_t>((value.HasClock ? client_report::HasClockFlag : 0) | (value.HasDrift ? client_report::HasDriftFlag : 0));
+	report.RttMs = value.RttMs;
+	report.OutboundDelayMs = value.OutboundDelayMs;
+	report.InboundDelayMs = value.InboundDelayMs;
+	report.OffsetMs = value.OffsetMs;
+	report.DriftPpm = value.DriftPpm;
+	report.SendRate = value.SendRate;
+	report.ReceiveRate = value.ReceiveRate;
+	report.TargetRate = value.TargetRate;
+	report.AckedRate = value.AckedRate;
+	report.LossPercent = value.LossPercent;
+	report.ResendRate = value.ResendRate;
+	report.QueuedBytes = value.QueuedBytes;
+	report.MessagesSentRate = value.MessagesSentRate;
+	report.MessagesReceivedRate = value.MessagesReceivedRate;
+	report.MessagesEchoedRate = value.MessagesEchoedRate;
+	report.MessageLossPercent = value.MessageLossPercent;
+	report.EchoP50Ms = value.EchoP50Ms;
+	report.EchoP95Ms = value.EchoP95Ms;
+	report.EchoMaxMs = value.EchoMaxMs;
+	report.UpP50Ms = value.UpP50Ms;
+	report.DownP50Ms = value.DownP50Ms;
+	report.Echoes = value.Echoes;
+	return report;
+}
+
+bool ReadReport(std::span<const uint8_t> data, sample& output) noexcept {
+	if (data.size() < sizeof(client_report)) return false;
+	client_report report;
+	std::memcpy(&report, data.data(), sizeof(report));
+	if (report.Magic != client_report::MagicValue || report.Version < 1) return false;
+	output.HasClock = (report.Flags & client_report::HasClockFlag) != 0;
+	output.HasDrift = (report.Flags & client_report::HasDriftFlag) != 0;
+	output.RttMs = report.RttMs;
+	output.OutboundDelayMs = report.OutboundDelayMs;
+	output.InboundDelayMs = report.InboundDelayMs;
+	output.OffsetMs = report.OffsetMs;
+	output.DriftPpm = report.DriftPpm;
+	output.SendRate = report.SendRate;
+	output.ReceiveRate = report.ReceiveRate;
+	output.TargetRate = report.TargetRate;
+	output.AckedRate = report.AckedRate;
+	output.LossPercent = report.LossPercent;
+	output.ResendRate = report.ResendRate;
+	output.QueuedBytes = report.QueuedBytes;
+	output.MessagesSentRate = report.MessagesSentRate;
+	output.MessagesReceivedRate = report.MessagesReceivedRate;
+	output.MessagesEchoedRate = report.MessagesEchoedRate;
+	output.MessageLossPercent = report.MessageLossPercent;
+	output.EchoP50Ms = report.EchoP50Ms;
+	output.EchoP95Ms = report.EchoP95Ms;
+	output.EchoMaxMs = report.EchoMaxMs;
+	output.UpP50Ms = report.UpP50Ms;
+	output.DownP50Ms = report.DownP50Ms;
+	output.Echoes = report.Echoes;
+	return true;
+}
+
 echo_tracker::echo_tracker() : m_Ring(RingSize) {}
 
 void echo_tracker::Reset() noexcept {

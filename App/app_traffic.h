@@ -2,7 +2,7 @@
 
 // The traffic generator's messages: a traffic_header, then filler up to the size chosen. The server stamps EchoArrivalUs
 // with its own clock and sends the message back as it came; the client then knows the round trip, and with the peer
-// clock's offset, each way's delay.
+// clock's offset, each way's delay. A client may also send a client_report, which the server keeps instead of echoing.
 
 #include <cstdint>
 #include <span>
@@ -48,6 +48,7 @@ struct traffic_config {
 			|| Type == net::data_type::COMMAND;
 		return isTypeValid && Size >= MinTrafficSize && Size <= MaxTrafficSize && Rate >= 1 && Rate <= MaxTrafficRate;
 	}
+	bool operator==(const traffic_config&) const = default;
 };
 
 // "AUDIO", "VIDEO", "RAW", "COMMAND"; false for another name.
@@ -56,6 +57,50 @@ const char* TrafficTypeName(net::data_type type);
 
 // The server side: stamps a traffic message in place. False when it is not one.
 bool StampEcho(std::span<uint8_t> data, uint64_t nowUs) noexcept;
+
+// What a client measures, sent to the server when it reports: the server cannot see the echoes, nor the loss on the way
+// up. Fields are only appended in later versions, so a longer report reads as this one.
+struct client_report {
+	static constexpr uint32_t MagicValue = 0x7072766E;  // "nvrp"
+	static constexpr uint16_t CurrentVersion = 1;
+	static constexpr uint16_t HasClockFlag = 1;
+	static constexpr uint16_t HasDriftFlag = 2;
+
+	uint32_t Magic = MagicValue;
+	uint16_t Version = CurrentVersion;
+	uint16_t Flags = 0;
+	float RttMs = 0;
+	float OutboundDelayMs = 0;
+	float InboundDelayMs = 0;
+	float OffsetMs = 0;
+	float DriftPpm = 0;
+	float SendRate = 0;
+	float ReceiveRate = 0;
+	float TargetRate = 0;
+	float AckedRate = 0;
+	float LossPercent = 0;
+	float ResendRate = 0;
+	float QueuedBytes = 0;
+	float MessagesSentRate = 0;
+	float MessagesReceivedRate = 0;
+	float MessagesEchoedRate = 0;
+	float MessageLossPercent = 0;
+	float EchoP50Ms = 0;
+	float EchoP95Ms = 0;
+	float EchoMaxMs = 0;
+	float UpP50Ms = 0;
+	float DownP50Ms = 0;
+	uint32_t Echoes = 0;
+};
+static_assert(sizeof(client_report) == 96);
+
+// A report covers this long; one not followed by another within ReportStaleUs is no longer shown.
+inline constexpr uint64_t ReportIntervalUs = 1'000'000;
+inline constexpr uint64_t ReportStaleUs = 3'000'000;
+
+client_report MakeReport(const sample& value) noexcept;
+// False when the data is not a report. TimeUs is left as it was.
+bool ReadReport(std::span<const uint8_t> data, sample& output) noexcept;
 
 struct traffic_totals {
 	uint64_t Sent = 0;

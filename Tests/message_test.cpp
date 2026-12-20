@@ -35,6 +35,8 @@ static void HeaderTest() {
 	heartbeat.NextSignature = 0xAABBCCDD;
 	heartbeat.EchoTimestamp = 123456789012345ull;
 	heartbeat.EchoHoldUs = 42;
+	heartbeat.BestTimestamp = 223456789012345ull;
+	heartbeat.BestArrivalUs = 323456789012345ull;
 
 	const auto datagram = Unsealed(header, data_type::CONTROL, BytesOf(heartbeat));
 	CHECK(datagram.size() == HeaderSize + FrameHeaderSize + sizeof(heartbeat));
@@ -46,6 +48,7 @@ static void HeaderTest() {
 	CHECK(ReadPayload(UnsealedPayloadOf(datagram, data_type::CONTROL), heartbeatRead));
 	CHECK(heartbeatRead.Type == control_type::HEARTBEAT && heartbeatRead.NextSignature == 0xAABBCCDD);
 	CHECK(heartbeatRead.EchoTimestamp == 123456789012345ull && heartbeatRead.EchoHoldUs == 42);
+	CHECK(heartbeatRead.BestTimestamp == 223456789012345ull && heartbeatRead.BestArrivalUs == 323456789012345ull);
 	CHECK(!ReadPayload(UnsealedPayloadOf(datagram, data_type::CONTROL).first(10), heartbeatRead));
 	CHECK(UnsealedPayloadOf(datagram, data_type::AUTH).empty());
 

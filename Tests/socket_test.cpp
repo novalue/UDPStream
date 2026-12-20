@@ -48,6 +48,8 @@ struct recorder final : io_handler {
 	std::vector<tcp_listener*> ConnectedListeners;
 	std::vector<std::vector<uint8_t>> Packets;
 	std::vector<std::pair<tcp_connection*, disconnect_reason>> Disconnected;
+	// Pauses the connection when this many packets were received, 0 for never.
+	size_t PauseAt = 0;
 
 	void OnDatagram(udp_socket& socket, const endpoint& from, message& datagram) override {
 		Datagrams.push_back({ &socket, from, { datagram.Data().begin(), datagram.Data().end() } });
@@ -57,7 +59,10 @@ struct recorder final : io_handler {
 		Connected.push_back(connection);
 		ConnectedListeners.push_back(listener);
 	}
-	void OnPacket(tcp_connection&, message& packet) override { Packets.push_back({ packet.Data().begin(), packet.Data().end() }); }
+	void OnPacket(tcp_connection& connection, message& packet) override {
+		Packets.push_back({ packet.Data().begin(), packet.Data().end() });
+		if (PauseAt != 0 && Packets.size() == PauseAt) connection.PauseReceive(true);
+	}
 	void OnDisconnected(tcp_connection& connection, disconnect_reason reason) override { Disconnected.push_back({ &connection, reason }); }
 };
 
@@ -409,6 +414,9 @@ static void TestTcpBasic() {
 	CHECK(client.Remote() == Loopback(pair.Listener->Local().Port));
 	tcp_connection& server = *pair.Server.Connected[0];
 	CHECK(server.Remote().Family == ip_family::IPV4 && server.Remote().Address[0] == 127 && server.Remote().Port != 0);
+	// Each end's own address is the other's remote one, the port at least for the side that connected from the wildcard.
+	CHECK(server.Local() == Loopback(pair.Listener->Local().Port));
+	CHECK(client.Local().Port == server.Remote().Port);
 	CHECK(pair.Pump([&] { return client.Stats().PacketsSent == sent.size(); }));
 	CHECK(server.Stats().PacketsReceived == sent.size());
 	CHECK(client.Stats().QueuedBytes == 0);
@@ -650,6 +658,56 @@ static void TestQueueFull() {
 	RawClose(raw);
 }
 
+// A paused connection reads nothing: the sender's queue fills; resumed, everything comes in order, the end last.
+static void TestPauseReceive() {
+	std::printf("TestPauseReceive\n");
+	io_config clientConfig;
+	clientConfig.SendQueueHardLimit = 256 << 20;
+	tcp_pair pair({}, clientConfig);
+	if (!pair.Outgoing || !pair.WaitConnected()) return;
+	tcp_connection& client = *pair.Outgoing;
+	tcp_connection& server = *pair.Server.Connected[0];
+
+	server.PauseReceive(true);
+	std::vector<std::vector<uint8_t>> sent;
+	uint64_t queued = 0;
+	for (uint32_t index = 0; index < 40000 && queued < (1 << 20); ++index) {
+		sent.push_back(MakePacket(data_type::COMMAND, index + 1, MaxFragmentPayload, index));
+		CHECK(client.Send(sent.back()));
+		if (index % 100 == 99) {
+			pair.Pump([] { return false; }, 2);
+			queued = client.Stats().QueuedBytes;
+		}
+	}
+	std::printf("  %zu packets sent before 1 MiB waited in the sender's queue\n", sent.size());
+	CHECK(queued >= (1 << 20));
+	CHECK(pair.Server.Packets.empty());
+
+	// Paused again in the middle of what was read.
+	pair.Server.PauseAt = 100;
+	server.PauseReceive(false);
+	CHECK(pair.Pump([&] { return pair.Server.Packets.size() == 100; }));
+	pair.Pump([] { return false; }, 50);
+	CHECK(pair.Server.Packets.size() == 100);
+	pair.Server.PauseAt = 0;
+	server.PauseReceive(false);
+	CHECK(pair.Pump([&] { return pair.Server.Packets.size() == sent.size(); }, 10000));
+	CHECK(pair.Server.Packets == sent);
+	CHECK(pair.Pump([&] { return client.Stats().QueuedBytes == 0; }));
+
+	// The peer closing while paused is reported once resumed, after its last packet.
+	server.PauseReceive(true);
+	const auto last = MakePacket(data_type::COMMAND, 1, 100, 1);
+	CHECK(client.Send(last));
+	client.Close(true);
+	pair.Pump([] { return false; }, 200);
+	CHECK(pair.Server.Disconnected.empty());
+	server.PauseReceive(false);
+	CHECK(pair.Pump([&] { return pair.Server.Disconnected.size() == 1; }));
+	CHECK(pair.Server.Packets.size() == sent.size() + 1 && pair.Server.Packets.back() == last);
+	if (!pair.Server.Disconnected.empty()) CHECK(pair.Server.Disconnected[0].second == disconnect_reason::CLOSED_BY_PEER);
+}
+
 static void TestConnectFailed() {
 	std::printf("TestConnectFailed\n");
 	message_pool pool(1 << 20, 1 << 16);
@@ -747,9 +805,114 @@ static void TestDestroyOpen() {
 	CHECK(pool.BuffersInUse() == 0);
 }
 
+// Closes a socket from its own handler on its first datagram, and counts what reaches it after.
+struct closing_handler final : io_handler {
+	io_loop* Loop = nullptr;
+	udp_socket* Closing = nullptr;
+	bool IsClosed = false;
+	uint32_t AfterClose = 0;
+	uint32_t Others = 0;
+
+	void OnDatagram(udp_socket& socket, const endpoint&, message&) override {
+		if (&socket != Closing) {
+			++Others;
+			return;
+		}
+		if (IsClosed) {
+			++AfterClose;
+			return;
+		}
+		IsClosed = true;
+		Loop->CloseUdp(&socket);
+	}
+	void OnConnected(const std::shared_ptr<tcp_connection>&, tcp_listener*) override {}
+	void OnPacket(tcp_connection&, message&) override {}
+	void OnDisconnected(tcp_connection&, disconnect_reason) override {}
+};
+
+static void TestCloseUdp() {
+	std::printf("TestCloseUdp\n");
+	message_pool pool(64 << 20, 1 << 20);
+	recorder events, senderEvents;
+	const auto hello = MakePacket(data_type::RAW, 1, 100, 1);
+	auto startedAt = steady::now();
+	{
+		io_loop loop(events, pool), senderLoop(senderEvents, pool);
+		udp_socket* sender = senderLoop.OpenUdp(Loopback(0));
+		udp_socket* closed = loop.OpenUdp(Loopback(0));
+		udp_socket* kept = loop.OpenUdp(Loopback(0));
+		CHECK(sender && closed && kept);
+		if (!sender || !closed || !kept) return;
+		const uint16_t closedPort = closed->Local().Port;
+		const uint16_t keptPort = kept->Local().Port;
+
+		// Closed from outside the handler: its port is free again, what is sent to it no longer arrives, the other one works.
+		CHECK(closed->SendTo(Loopback(sender->Local().Port), hello));
+		CHECK(Pump({ &loop, &senderLoop }, [&] { return senderEvents.Datagrams.size() == 1; }));
+		loop.CloseUdp(closed);
+		loop.CloseUdp(nullptr);
+		for (int index = 0; index < 10; ++index) sender->SendTo(Loopback(closedPort), hello);
+		CHECK(sender->SendTo(Loopback(keptPort), hello));
+		CHECK(Pump({ &loop, &senderLoop }, [&] { return events.Datagrams.size() == 1; }));
+		Pump({ &loop, &senderLoop }, [] { return false; }, 50);
+		CHECK(events.Datagrams.size() == 1 && events.Datagrams[0].Socket == kept);
+		udp_socket* reopened = loop.OpenUdp(Loopback(closedPort));
+		CHECK(reopened != nullptr);
+		if (reopened) loop.CloseUdp(reopened);
+
+		// Opened, used and closed many times: nothing stays behind.
+		events.Datagrams.clear();
+		for (int cycle = 0; cycle < 500; ++cycle) {
+			udp_socket* brief = loop.OpenUdp(Loopback(0));
+			CHECK(brief != nullptr);
+			if (!brief) break;
+			brief->SendTo(Loopback(keptPort), hello);
+			sender->SendTo(Loopback(brief->Local().Port), hello);
+			loop.RunOnce(0);
+			loop.CloseUdp(brief);
+			if (cycle % 10 == 0) loop.RunOnce(0);
+		}
+		Pump({ &loop, &senderLoop }, [&] {
+			size_t toKept = 0;
+			for (const auto& datagram : events.Datagrams) toKept += datagram.Socket == kept;
+			return toKept == 500;
+		}, 2000);
+		size_t toKept = 0;
+		for (const auto& datagram : events.Datagrams) toKept += datagram.Socket == kept;
+		CHECK(toKept == 500);
+		startedAt = steady::now();
+	}
+	const auto destroyMs = std::chrono::duration_cast<std::chrono::milliseconds>(steady::now() - startedAt).count();
+	std::printf("  loop closed in %lld ms\n", static_cast<long long>(destroyMs));
+	CHECK(destroyMs < 1000);
+	events.Datagrams.clear();
+	CHECK(pool.BuffersInUse() == 0);
+
+	// Closed by its own handler on the first of a burst: nothing more reaches it, the other socket still receives.
+	closing_handler closer;
+	{
+		io_loop loop(closer, pool), senderLoop(senderEvents, pool);
+		closer.Loop = &loop;
+		udp_socket* sender = senderLoop.OpenUdp(Loopback(0));
+		closer.Closing = loop.OpenUdp(Loopback(0));
+		udp_socket* kept = loop.OpenUdp(Loopback(0));
+		CHECK(sender && closer.Closing && kept);
+		if (!sender || !closer.Closing || !kept) return;
+		const endpoint closing = Loopback(closer.Closing->Local().Port);
+		for (int index = 0; index < 200; ++index) sender->SendTo(closing, hello);
+		CHECK(sender->SendTo(Loopback(kept->Local().Port), hello));
+		CHECK(Pump({ &loop, &senderLoop }, [&] { return closer.IsClosed && closer.Others == 1; }));
+		Pump({ &loop, &senderLoop }, [] { return false; }, 50);
+		CHECK(closer.AfterClose == 0);
+	}
+	senderEvents.Datagrams.clear();
+	CHECK(pool.BuffersInUse() == 0);
+}
+
 int main() {
 	TestUdp();
 	TestUdpBatch();
+	TestCloseUdp();
 	TestTcpBasic();
 	TestTcpAbort();
 	TestTcpThreads();
@@ -757,6 +920,7 @@ int main() {
 	TestLinger();
 	TestStaleDrop();
 	TestQueueFull();
+	TestPauseReceive();
 	TestConnectFailed();
 	TestTcpIpv6();
 	TestWake();

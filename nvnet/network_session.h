@@ -556,6 +556,10 @@ private:
 	// The peer's last heartbeat Timestamp and when it arrived, echoed in the next heartbeat sent.
 	uint64_t m_EchoTimestamp = 0;
 	uint64_t m_EchoReceivedUs = 0;
+	// Reported in the next heartbeat sent: see heartbeat_payload::BestTimestamp. Over TCP a packet waits behind the ones
+	// before it, so the best of all of them is far closer to the path's delay than any single one.
+	uint64_t m_BestTimestamp = 0;
+	uint64_t m_BestArrivalUs = 0;
 
 	// RFC 6298 smoothing.
 	uint64_t m_SmoothedRttUs;

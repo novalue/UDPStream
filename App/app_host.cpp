@@ -118,7 +118,12 @@ void host::Peers(std::vector<peer_info>& output) const {
 		return left.ConnectedUs != right.ConnectedUs ? left.ConnectedUs < right.ConnectedUs : left.ClientId < right.ClientId;
 	});
 	output.reserve(order.size());
-	for (const join_key& key : order) output.push_back(*key.Info);
+	const uint64_t nowUs = net::NowUs();
+	for (const join_key& key : order) {
+		output.push_back(*key.Info);
+		peer_info& info = output.back();
+		if (info.HasReport && nowUs - info.ReportUs > ReportStaleUs) info.HasReport = false;
+	}
 }
 
 bool host::PeerHistory(uint32_t clientId, std::vector<sample>& output) const {
@@ -145,9 +150,14 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 	const std::string_view password = separator == std::string_view::npos ? std::string_view{} : credentials.substr(separator + 1);
 	const std::string shownName = name.empty() ? std::string(nv::string::Format<"client %^">(clientId).View()) : std::string(name);
 	const char* transport = request.Transport == net::transport_type::UDP ? "UDP" : "TCP";
+	net::endpoint address = request.Address;
+	if (m_Config.ClientAddress) {
+		const net::endpoint client = m_Config.ClientAddress(request.Transport, request.Address);
+		if (client.IsValid()) address = client;
+	}
 
 	if (!m_Config.Password.empty() && !SameText(password, m_Config.Password)) {
-		m_Log.Warning<"%^ (%^, %^) refused: wrong password">(shownName, request.Address.ToString(), transport);
+		m_Log.Warning<"%^ (%^, %^) refused: wrong password">(shownName, address.ToString(), transport);
 		owner.Reject(clientId, net::close_reason::AUTH_REJECTED);
 		return;
 	}
@@ -156,7 +166,7 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 		peer& entry = m_Peers.FindOrAdd(clientId);
 		entry.Info.ClientId = clientId;
 		entry.Info.Name = shownName;
-		entry.Info.Address = request.Address;
+		entry.Info.Address = address;
 		entry.Info.Transport = request.Transport;
 	}
 	owner.Accept(clientId);
@@ -180,7 +190,19 @@ void host::OnConnected(net::server&, uint32_t clientId) {
 }
 
 void host::OnMessage(net::server& owner, uint32_t clientId, net::message& received) {
-	StampEcho(received.Data(), net::NowUs());
+	const uint64_t nowUs = net::NowUs();
+	sample report;
+	if (ReadReport(received.Data(), report)) {
+		report.TimeUs = nowUs - m_StartUs;
+		std::scoped_lock lock(m_Lock);
+		if (peer* found = m_Peers.Find(clientId)) {
+			found->Info.HasReport = true;
+			found->Info.ReportUs = nowUs;
+			found->Info.Report = report;
+		}
+		return;
+	}
+	StampEcho(received.Data(), nowUs);
 	owner.Send(clientId, received.Info.Type, received.Data(), false);
 }
 

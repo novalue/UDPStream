@@ -114,6 +114,7 @@ void session_link::Open(uint32_t clientId, uint32_t signature, const crypto::ses
 	m_Stats.QueuedBytes = 0;
 	m_Clock.Reset();
 	m_Stats.PeerClock = {};
+	m_BestTimestamp = 0;
 	Restart(nowUs);
 }
 
@@ -589,8 +590,13 @@ void session_link::SendHeartbeat(uint64_t nowUs) {
 	}
 	if (m_EchoTimestamp != 0) {
 		heartbeat.EchoTimestamp = m_EchoTimestamp;
-		heartbeat.EchoHoldUs = static_cast<uint32_t>((std::min)(nowUs - m_EchoReceivedUs, uint64_t{ UINT32_MAX }));
+		// A busy loop's time can be a little before the receive it handles after: held 0, not a wrapped 71 minutes.
+		const uint64_t holdUs = nowUs > m_EchoReceivedUs ? nowUs - m_EchoReceivedUs : 0;
+		heartbeat.EchoHoldUs = static_cast<uint32_t>((std::min)(holdUs, uint64_t{ UINT32_MAX }));
 	}
+	heartbeat.BestTimestamp = m_BestTimestamp;
+	heartbeat.BestArrivalUs = m_BestArrivalUs;
+	m_BestTimestamp = 0;
 	AppendControl(BytesOf(heartbeat), nowUs);
 	m_NextHeartbeatUs = nowUs + MsToUs(m_Config.HeartbeatMs);
 }
@@ -624,6 +630,7 @@ void session_link::ResetPath(uint64_t rttSampleUs, uint64_t nowUs) noexcept {
 	// The delays of the old path tell nothing of the new one's.
 	m_Clock.Reset();
 	m_Stats.PeerClock = {};
+	m_BestTimestamp = 0;
 	// What the old path lost is resent now, at the pace of the new one.
 	for (uint32_t sequence = m_OldestUnacked; sequence != m_NextReliableSequence; ++sequence) {
 		reliable_outgoing& slot = m_Outgoing.At(sequence);
@@ -814,6 +821,10 @@ receive_status session_link::Receive(const packet_header& header, message& datag
 	if (m_Transport == transport_type::UDP) m_Feedback.Record(header.PacketNumber, nowUs);
 	m_Clock.AddInbound(header.Timestamp, nowUs);
 	m_Stats.PeerClock = m_Clock.Estimate();
+	if (m_BestTimestamp == 0 || static_cast<int64_t>(nowUs - header.Timestamp) < static_cast<int64_t>(m_BestArrivalUs - m_BestTimestamp)) {
+		m_BestTimestamp = header.Timestamp;
+		m_BestArrivalUs = nowUs;
+	}
 
 	// Server: the client switched to the proposed Signature.
 	if (m_ProposedSignature != 0 && header.Signature == m_ProposedSignature) {
@@ -913,12 +924,14 @@ receive_status session_link::ReceiveControl(const packet_header& header, std::sp
 
 			const uint64_t echoTimestamp = heartbeat.EchoTimestamp;
 			const uint64_t echoHoldUs = heartbeat.EchoHoldUs;
-			if (echoTimestamp != 0 && nowUs >= echoTimestamp + echoHoldUs) AddRttSample(nowUs - echoTimestamp - echoHoldUs);
-			// Our packet arrived when the peer started holding it: the only outbound sample over TCP.
-			if (echoTimestamp != 0 && header.Timestamp >= echoHoldUs) {
-				m_Clock.AddOutbound(echoTimestamp, header.Timestamp - echoHoldUs);
-				m_Stats.PeerClock = m_Clock.Estimate();
-			}
+			// Held longer than the round trip: not an echo of ours to measure by.
+			const bool isEchoValid = echoTimestamp != 0 && nowUs >= echoTimestamp + echoHoldUs;
+			if (isEchoValid) AddRttSample(nowUs - echoTimestamp - echoHoldUs);
+			// Over TCP the only outbound samples (over UDP, FEEDBACK has given them already). A packet waits there behind
+			// the ones before it: the lowest of the peer's report places the line, our echoed one tells the queueing now.
+			if (heartbeat.BestTimestamp != 0) m_Clock.AddOutboundLowest(heartbeat.BestTimestamp, heartbeat.BestArrivalUs);
+			if (isEchoValid && header.Timestamp >= echoHoldUs) m_Clock.AddOutbound(echoTimestamp, header.Timestamp - echoHoldUs);
+			m_Stats.PeerClock = m_Clock.Estimate();
 
 			const uint32_t nextSignature = heartbeat.NextSignature;
 			if (m_Role == session_role::CLIENT && nextSignature != 0 && nextSignature != m_Signature && nextSignature != m_PreviousSignature) {

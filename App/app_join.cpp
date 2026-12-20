@@ -52,6 +52,8 @@ bool joiner::Start(const join_config& config, std::string& error) {
 	m_HasJoined = false;
 	m_HasOffset = false;
 	m_OffsetUs = 0;
+	m_IsReporting = config.IsReporting;
+	m_Unreported.clear();
 	{
 		std::scoped_lock lock(m_Lock);
 		m_Status = {};
@@ -207,6 +209,7 @@ void joiner::TakeSample(uint64_t nowUs) {
 	m_Tracker.Take(value, static_cast<double>(nowUs - m_LastSampleUs) / 1e6);
 	m_LastSampleUs = nowUs;
 	if (m_IsClearRequested.exchange(false)) m_Tracker.ClearHistograms();
+	Report(value, nowUs);
 
 	std::scoped_lock lock(m_Lock);
 	m_History.Push(value);
@@ -219,10 +222,27 @@ void joiner::TakeSample(uint64_t nowUs) {
 	m_Histograms.Down = m_Tracker.DownDelays();
 }
 
+void joiner::Report(const sample& value, uint64_t nowUs) {
+	if (m_Client->State() != net::client_state::CONNECTED) {
+		m_Unreported.clear();
+		return;
+	}
+	m_Unreported.push_back(value);
+	if (nowUs - m_LastReportUs < ReportIntervalUs) return;
+	if (m_IsReporting) {
+		const client_report report = MakeReport(Average(m_Unreported, m_Unreported.size()));
+		m_Client->Send(net::data_type::RAW, { reinterpret_cast<const uint8_t*>(&report), sizeof(report) }, true);
+	}
+	m_Unreported.clear();
+	m_LastReportUs = nowUs;
+}
+
 void joiner::OnConnected(net::client& owner, uint32_t clientId) {
 	m_TrafficStartUs = net::NowUs();
 	m_TrafficSent = 0;
 	m_Sampler.Reset();
+	m_Unreported.clear();
+	m_LastReportUs = m_TrafficStartUs;
 	const net::crypto::public_key identity = owner.ServerIdentity();
 	const std::string& server = m_ServerName;
 

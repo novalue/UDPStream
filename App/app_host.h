@@ -1,11 +1,12 @@
 #pragma once
 
 // The application's server: accepts clients (with a password when one is set), echoes what they send, stamping the
-// traffic generator's messages, and samples every session.
+// traffic generator's messages, and samples every session. The reports of the clients are kept, not echoed.
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -33,6 +34,9 @@ struct host_config {
 	std::string Password;
 	uint32_t Workers = 2;
 	uint32_t MaxClients = 256;
+	// Behind a relay such as the impairment proxy: the client's own address from the one the server sees, invalid when not
+	// known. Called from the server's threads while it runs.
+	std::function<net::endpoint(net::transport_type transport, const net::endpoint& seen)> ClientAddress;
 };
 
 struct peer_info {
@@ -42,6 +46,10 @@ struct peer_info {
 	net::transport_type Transport = net::transport_type::UDP;
 	uint64_t ConnectedUs = 0;
 	sample Last;
+	// What the client measures, when it reports: its last client_report, received at ReportUs.
+	bool HasReport = false;
+	uint64_t ReportUs = 0;
+	sample Report;
 };
 
 // Client name and password, as the joiner sends them and the host reads them.
@@ -66,7 +74,7 @@ public:
 	net::crypto::public_key IdentityKey() const noexcept;
 	net::server_stats Stats() const noexcept;
 
-	// The clients connected, with their last sample.
+	// The clients connected, with their last sample, and their report when one came within ReportStaleUs.
 	void Peers(std::vector<peer_info>& output) const;
 	bool PeerHistory(uint32_t clientId, std::vector<sample>& output) const;
 	// The sums over the clients: rates add up, delays are averaged.
