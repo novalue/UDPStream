@@ -43,6 +43,13 @@ static bool ParseUnsigned(std::string_view text, uint32_t& value) {
 	return result == std::errc{} && end == text.data() + text.size() && !text.empty();
 }
 
+static std::filesystem::path Utf8Path(std::string_view text) {
+	return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+// The files shown that can be sent are read again this often.
+static constexpr uint64_t LocalFilesIntervalUs = 2'000'000;
+
 static constexpr std::string_view LayoutNames[] = { "dashboard", "tabs", "sidebar" };
 static constexpr uint32_t RangeValues[] = { 30, 60, 300 };
 
@@ -98,10 +105,14 @@ void application::LoadSettings() {
 		else if (name == "server.udp") m_Forms[1].IsUdp = value != "0";
 		else if (name == "server.tcp") m_Forms[1].IsTcp = value != "0";
 		else if (name == "server.impair") m_Forms[1].IsImpaired = value == "1";
+		else if (name == "server.upload") m_Forms[1].UploadDir = value;
+		else if (name == "server.download") m_Forms[1].DownloadDir = value;
 		else if (name == "client.server") m_Forms[2].Server = value;
 		else if (name == "client.transport") m_Forms[2].Transport = value == "tcp" ? 1 : 0;
 		else if (name == "client.name") m_Forms[2].Name = value;
 		else if (name == "client.impair") m_Forms[2].IsImpaired = value == "1";
+		else if (name == "client.upload") m_Forms[2].UploadDir = value;
+		else if (name == "client.download") m_Forms[2].DownloadDir = value;
 		else if (name == "proxy.listen") m_Forms[3].Listen = value;
 		else if (name == "proxy.server") m_Forms[3].Server = value;
 		else if (name == "traffic.enabled") m_Traffic.IsEnabled = value != "0";
@@ -130,10 +141,14 @@ void application::SaveSettings() const {
 	file << "server.udp=" << (m_Forms[1].IsUdp ? 1 : 0) << '\n';
 	file << "server.tcp=" << (m_Forms[1].IsTcp ? 1 : 0) << '\n';
 	file << "server.impair=" << (m_Forms[1].IsImpaired ? 1 : 0) << '\n';
+	file << "server.upload=" << m_Forms[1].UploadDir << '\n';
+	file << "server.download=" << m_Forms[1].DownloadDir << '\n';
 	file << "client.server=" << m_Forms[2].Server << '\n';
 	file << "client.transport=" << (m_Forms[2].Transport == 1 ? "tcp" : "udp") << '\n';
 	file << "client.name=" << m_Forms[2].Name << '\n';
 	file << "client.impair=" << (m_Forms[2].IsImpaired ? 1 : 0) << '\n';
+	file << "client.upload=" << m_Forms[2].UploadDir << '\n';
+	file << "client.download=" << m_Forms[2].DownloadDir << '\n';
 	file << "proxy.listen=" << m_Forms[3].Listen << '\n';
 	file << "proxy.server=" << m_Forms[3].Server << '\n';
 	file << "traffic.enabled=" << (m_Traffic.IsEnabled ? 1 : 0) << '\n';
@@ -193,6 +208,9 @@ bool application::ParseArguments(int argc, char** argv, std::string& error) {
 			else if (name == "bind") form.Bind = value;
 			else if (name == "name") form.Name = value;
 			else if (name == "password") form.Password = value;
+			// The command line's text, in the code page on Windows, made UTF-8 as the form holds it.
+			else if (name == "upload-dir" && HasFiles()) form.UploadDir = app::PathText(std::filesystem::path(std::string(value)));
+			else if (name == "download-dir" && HasFiles()) form.DownloadDir = app::PathText(std::filesystem::path(std::string(value)));
 			else if (name == "clients" && m_Mode == app_mode::LOCAL && isNumber && number >= 1 && number <= app::MaxLocalClients) {
 				form.Clients = value;
 			}
@@ -310,6 +328,17 @@ bool application::IsTcpOnly() const noexcept {
 	return false;
 }
 
+std::filesystem::path application::FolderOf(app_mode mode, bool isUpload, bool isDefault) const {
+	if (mode != app_mode::SERVER && mode != app_mode::CLIENT) return {};
+	const session_form& form = m_Forms[static_cast<size_t>(mode) - 1];
+	const std::string_view given = Trim(isUpload ? form.UploadDir : form.DownloadDir);
+	if (!isDefault && !given.empty()) return Utf8Path(given);
+	const std::filesystem::path base = app::FilesDirectory();
+	if (base.empty()) return {};
+	const char* const name = isUpload ? "upload" : "download";
+	return mode == app_mode::SERVER ? base / "server" / name : base / name;
+}
+
 void application::SetMode(app_mode mode) {
 	Stop();
 	m_Mode = mode;
@@ -400,6 +429,8 @@ bool application::StartServer(std::string& error) {
 		return false;
 	}
 	config.Password = form.Password;
+	config.UploadDir = FolderOf(app_mode::SERVER, true);
+	config.DownloadDir = FolderOf(app_mode::SERVER, false);
 	std::string warning;
 	const net::crypto::identity_key identity = LoadServerIdentity(warning);
 	if (!warning.empty()) Note<"warning: %^">(nv::LogLevel::Warning, warning);
@@ -434,6 +465,9 @@ bool application::StartClient(std::string& error) {
 	config.Traffic = m_Traffic;
 	config.IsReporting = m_IsReporting;
 	config.Hosts = &m_KnownHosts;
+	config.UploadDir = FolderOf(app_mode::CLIENT, true);
+	config.DownloadDir = FolderOf(app_mode::CLIENT, false);
+	config.IsListing = true;
 	m_Join = std::make_unique<app::joiner>(m_Log);
 	if (form.IsImpaired) {
 		m_Proxy = std::make_unique<app::proxy>();
@@ -522,6 +556,11 @@ void application::ClearData() {
 	m_HasProxyCounters = false;
 	m_ProxyCounters[0] = m_ProxyCounters[1] = {};
 	m_ProxyClients = 0;
+	m_Transfers.clear();
+	m_Folders = {};
+	m_LocalFiles.clear();
+	m_LocalFilesUs = 0;
+	m_RemoteFiles = {};
 	BuildColumns();
 }
 
@@ -551,8 +590,28 @@ void application::Fetch() {
 		}
 	}
 	SampleProxy(nowUs);
+	if (HasFiles()) FetchFiles(nowUs);
 	CopyEvents();
 	BuildColumns();
+}
+
+void application::FetchFiles(uint64_t nowUs) {
+	if (app::host* server = Host()) {
+		m_Folders = server->Folders();
+		server->Transfers(m_Transfers);
+	}
+	else if (app::joiner* join = Join()) {
+		m_Folders = join->Folders();
+		join->Transfers(m_Transfers);
+		m_RemoteFiles = join->RemoteFiles();
+	}
+	else {
+		return;
+	}
+	if (m_LocalFilesUs == 0 || nowUs - m_LocalFilesUs >= LocalFilesIntervalUs) {
+		m_LocalFilesUs = nowUs;
+		m_LocalFiles = m_Folders.Upload.empty() ? std::vector<app::file_entry>() : app::ListFiles(m_Folders.Upload);
+	}
 }
 
 void application::SampleProxy(uint64_t nowUs) {

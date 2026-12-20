@@ -1003,6 +1003,7 @@ void io_loop_state::PostAccept(accept_operation& accept) {
 		IsStarving = true;
 		return;
 	}
+	if (Config.TcpReceiveBufferSize != 0) SetOption(accept.Accepted, SOL_SOCKET, SO_RCVBUF, static_cast<int>(Config.TcpReceiveBufferSize));
 	accept.Reset();
 	DWORD bytes = 0;
 	PendingOperations.fetch_add(1, std::memory_order_relaxed);
@@ -1296,6 +1297,10 @@ tcp_listener* io_loop::Listen(const endpoint& local) {
 	if (family == AF_INET6) detail::SetOption(handle, IPPROTO_IPV6, IPV6_V6ONLY, 0);
 	// No other process can bind the same port meanwhile.
 	detail::SetOption(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+	// The window the handshake offers.
+	if (state.Config.TcpReceiveBufferSize != 0) {
+		detail::SetOption(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(state.Config.TcpReceiveBufferSize));
+	}
 	sockaddr_storage address;
 	const int length = detail::ToSockaddr(local, family, address);
 	if (bind(handle, reinterpret_cast<const sockaddr*>(&address), length) != 0 || listen(handle, SOMAXCONN) != 0
@@ -1321,6 +1326,9 @@ std::shared_ptr<tcp_connection> io_loop::Connect(const endpoint& remote) {
 	if (handle == INVALID_SOCKET) {
 		state.Error = WSAGetLastError();
 		return nullptr;
+	}
+	if (state.Config.TcpReceiveBufferSize != 0) {
+		detail::SetOption(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(state.Config.TcpReceiveBufferSize));
 	}
 
 	// ConnectEx wants a bound socket.
@@ -1397,6 +1405,15 @@ uint32_t io_loop::RunOnce(uint32_t maxWaitMs) {
 // ------------------------------------------------------------------------------------------------------------------
 // Linux: epoll. UDP sockets and listeners are level-triggered; connections are edge-triggered for reading and writing,
 // and any thread writes directly until the socket is full, the loop resuming on EPOLLOUT.
+
+static void SetUnsentLimit(int socket, const io_config& config) noexcept {
+#ifdef TCP_NOTSENT_LOWAT
+	if (config.TcpUnsentLimit != 0) SetOption(socket, IPPROTO_TCP, TCP_NOTSENT_LOWAT, static_cast<int>(config.TcpUnsentLimit));
+#else
+	(void)socket;
+	(void)config;
+#endif
+}
 
 void connection_impl::WriteLocked() noexcept {
 	if (!IsConnected || IsFailed || IsWriteBlocked || Loop == nullptr) return;
@@ -1485,6 +1502,7 @@ void io_loop_state::AcceptConnections(listener_impl& listener) {
 			return;
 		}
 		SetOption(accepted, IPPROTO_TCP, TCP_NODELAY, 1);
+		SetUnsentLimit(accepted, Config);
 		auto created = std::make_shared<connection_impl>(this, accepted, FromSockaddr(reinterpret_cast<const sockaddr*>(&from)), Config);
 		created->LocalAddress = LocalAddressOf(accepted);
 		created->IsConnected = true;
@@ -1643,6 +1661,10 @@ tcp_listener* io_loop::Listen(const endpoint& local) {
 	if (family == AF_INET6) detail::SetOption(handle, IPPROTO_IPV6, IPV6_V6ONLY, 0);
 	// A restarted server binds again at once, despite connections of the previous run in TIME_WAIT.
 	detail::SetOption(handle, SOL_SOCKET, SO_REUSEADDR, 1);
+	// Accepted connections take it.
+	if (state.Config.TcpReceiveBufferSize != 0) {
+		detail::SetOption(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(state.Config.TcpReceiveBufferSize));
+	}
 	sockaddr_storage address;
 	const socklen_t length = detail::ToSockaddr(local, family, address);
 	if (bind(handle, reinterpret_cast<const sockaddr*>(&address), length) != 0 || listen(handle, SOMAXCONN) != 0
@@ -1665,6 +1687,10 @@ std::shared_ptr<tcp_connection> io_loop::Connect(const endpoint& remote) {
 		return nullptr;
 	}
 	detail::SetOption(handle, IPPROTO_TCP, TCP_NODELAY, 1);
+	detail::SetUnsentLimit(handle, state.Config);
+	if (state.Config.TcpReceiveBufferSize != 0) {
+		detail::SetOption(handle, SOL_SOCKET, SO_RCVBUF, static_cast<int>(state.Config.TcpReceiveBufferSize));
+	}
 
 	auto created = std::make_shared<detail::connection_impl>(&state, handle, remote, state.Config);
 	if (!state.Watch(handle, created->Source, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET)) {

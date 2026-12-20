@@ -93,24 +93,27 @@ static void FrameTest() {
 	const std::vector<uint8_t> video(10, 0x77);
 	const uint8_t control[] = { 9, 8 };
 	frame written[3];
-	written[0].Type = data_type::COMMAND; written[0].Sequence = 7; written[0].Data = command;
+	written[0].Type = data_type::COMMAND; written[0].Sequence = 7; written[0].OrderGap = 200; written[0].Data = command;
 	written[1].Type = data_type::VIDEO; written[1].Sequence = 9; written[1].FragmentIndex = 1; written[1].FragmentCount = 3; written[1].Data = video;
 	written[2].Type = data_type::CONTROL; written[2].Data = control;
 
 	std::vector<uint8_t> frames(MaxFramesSize);
 	uint32_t size = 0;
 	for (const frame& value : written) size += WriteFrame(std::span<uint8_t>(frames).subspan(size), value);
-	CHECK(size == SequencedFrameHeaderSize + 5 + FragmentFrameHeaderSize + 10 + FrameHeaderSize + 2);
+	const uint32_t commandSize = SequencedFrameHeaderSize + OrderGapSize + 5;
+	CHECK(FrameSize(data_type::COMMAND, false, 5) == commandSize);
+	CHECK(size == commandSize + FragmentFrameHeaderSize + 10 + FrameHeaderSize + 2);
 	frames.resize(size);
-	CHECK(frames[SequencedFrameHeaderSize + 5] == (static_cast<uint8_t>(data_type::VIDEO) | FragmentedFrameBit));
+	CHECK(frames[commandSize] == (static_cast<uint8_t>(data_type::VIDEO) | FragmentedFrameBit));
 
 	uint32_t offset = 0;
 	frame read;
-	CHECK(ReadFrame(frames, offset, read) && offset == SequencedFrameHeaderSize + 5);
+	CHECK(ReadFrame(frames, offset, read) && offset == commandSize);
 	CHECK(read.Type == data_type::COMMAND && read.Sequence == 7 && read.FragmentCount == 1 && read.Data.size() == 5 && read.Data[4] == 5);
+	CHECK(read.OrderGap == 200);
 	CHECK(ReadFrame(frames, offset, read));
 	CHECK(read.Type == data_type::VIDEO && read.Sequence == 9 && read.FragmentIndex == 1 && read.FragmentCount == 3);
-	CHECK(read.Data.size() == 10 && read.Data[9] == 0x77);
+	CHECK(read.Data.size() == 10 && read.Data[9] == 0x77 && read.OrderGap == 1);
 	CHECK(ReadFrame(frames, offset, read) && offset == size);
 	CHECK(read.Type == data_type::CONTROL && read.Sequence == 0 && read.Data.size() == 2 && read.Data[0] == 9);
 	CHECK(!ReadFrame(frames, offset, read));
@@ -122,9 +125,26 @@ static void FrameTest() {
 	empty.Type = data_type::COMMAND;
 	empty.Sequence = 3;
 	const auto emptyBytes = FrameBytes(empty);
-	CHECK(emptyBytes.size() == SequencedFrameHeaderSize && IsFrameValid(emptyBytes));
+	CHECK(emptyBytes.size() == SequencedFrameHeaderSize + OrderGapSize && IsFrameValid(emptyBytes));
 
-	CHECK(WriteFrame(std::span<uint8_t>(frames.data(), SequencedFrameHeaderSize + 4), written[0]) == 0);
+	CHECK(WriteFrame(std::span<uint8_t>(frames.data(), commandSize - 1), written[0]) == 0);
+
+	// OrderGap: 1 to MaxOrderGap, also in a fragment; 0 is malformed.
+	frame gapped = written[0];
+	gapped.OrderGap = 0;
+	CHECK(WriteFrame(frames, gapped) == 0);
+	gapped.OrderGap = MaxOrderGap;
+	gapped.FragmentIndex = 2;
+	gapped.FragmentCount = 4;
+	const auto gappedBytes = FrameBytes(gapped);
+	CHECK(gappedBytes.size() == FragmentFrameHeaderSize + OrderGapSize + 5);
+	CHECK(gappedBytes[FragmentFrameHeaderSize] == 0xFF && gappedBytes[FragmentFrameHeaderSize + 1] == 0xFF);
+	offset = 0;
+	CHECK(ReadFrame(gappedBytes, offset, read) && read.OrderGap == MaxOrderGap && read.FragmentIndex == 2 && read.Data[0] == 1);
+	auto zeroGap = FrameBytes(written[0]);
+	zeroGap[SequencedFrameHeaderSize] = zeroGap[SequencedFrameHeaderSize + 1] = 0;
+	offset = 0;
+	CHECK(!ReadFrame(zeroGap, offset, read));
 
 	// Malformed: unknown types, fragmented CONTROL or AUTH, fragment count and index, truncated header or data.
 	const auto base = FrameBytes(written[0]);

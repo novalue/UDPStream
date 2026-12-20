@@ -224,6 +224,7 @@ int32_t application::Tables(int32_t x, int32_t y, int32_t w) {
 		y = end + gap;
 	};
 	if (IsClientView()) next(TrafficTable(x, y, w));
+	if (HasFiles() && !m_Transfers.empty()) next(TransfersTable(x, y, w));
 	if (m_Mode == app_mode::PROXY || Proxy() != nullptr) next(ProxyTable(x, y, w));
 	if (m_Mode == app_mode::SERVER || m_Mode == app_mode::LOCAL) next(PeersTable(x, y, w));
 	if ((m_Mode == app_mode::SERVER || m_Mode == app_mode::LOCAL)
@@ -271,6 +272,132 @@ int32_t application::ProxyTable(int32_t x, int32_t y, int32_t w) {
 			FormatBytes(static_cast<double>(counters.BytesForwarded)), nv::string::From(counters.Lost), nv::string::From(counters.Overflowed),
 			nv::string::From(counters.Duplicated), nv::string::From(counters.InFlight) };
 		Cells(m_Ui, content.TakeTop(rowHeight), row, Weights, colors.Text, m_Fonts.Text);
+	}
+	return area.Bottom();
+}
+
+int32_t application::TransfersTable(int32_t x, int32_t y, int32_t w) {
+	static constexpr size_t MaxRows = 12;
+	const theme& colors = m_Ui.Colors();
+	const bool isServer = m_Mode == app_mode::SERVER;
+	auto isFinished = [](const app::transfer_status& status) {
+		return status.State == app::transfer_state::DONE || status.State == app::transfer_state::FAILED;
+	};
+	// What still runs first, in order, then what ended, the last first.
+	std::vector<const app::transfer_status*> shown;
+	for (const app::transfer_status& status : m_Transfers) {
+		if (!isFinished(status)) shown.push_back(&status);
+	}
+	const size_t running = shown.size();
+	for (const app::transfer_status& status : m_Transfers) {
+		if (isFinished(status)) shown.push_back(&status);
+	}
+	std::stable_sort(shown.begin() + static_cast<ptrdiff_t>(running), shown.end(),
+		[](const app::transfer_status* a, const app::transfer_status* b) { return a->EndUs > b->EndUs; });
+	const size_t total = shown.size();
+	if (shown.size() > MaxRows) shown.resize(MaxRows);
+
+	const int32_t rowHeight = m_Ui.Px(28);
+	const int32_t rows = static_cast<int32_t>(shown.size()) + (total > shown.size() ? 1 : 0);
+	const rect area{ x, y, w, m_Ui.Px(24) + m_Ui.Px(26) + (rows + 1) * rowHeight };
+	rect content = m_Ui.Panel(area, nv::string::Format<"Transfers, %^ running, %^ ended">(running, total - running));
+	app::joiner* join = isServer ? nullptr : Join();
+	app::host* server = isServer ? Host() : nullptr;
+	if (join != nullptr && total > running) {
+		const rect clear{ area.Right() - m_Ui.Px(12) - m_Ui.Px(120), area.Y + m_Ui.Px(8), m_Ui.Px(120), m_Ui.Px(26) };
+		if (m_Ui.Button(clear, "Clear ended", button_style::FLAT)) {
+			join->ClearFinishedTransfers();
+			m_LastFetchUs = 0;
+		}
+	}
+
+	static constexpr float ClientWeights[] = { 2.4f, 1, 2, 1.1f, 1.3f, 1.8f, 0.9f };
+	static constexpr float ServerWeights[] = { 2.2f, 1.3f, 1, 1.8f, 1.1f, 1.3f, 1.8f, 0.9f };
+	const std::span<const float> weights = isServer ? std::span<const float>(ServerWeights) : std::span<const float>(ClientWeights);
+	const size_t progressCell = isServer ? 3 : 2;
+	float weightSum = 0;
+	for (float weight : weights) weightSum += weight;
+	auto cellOf = [&](const rect& row, size_t index) {
+		float before = 0;
+		for (size_t at = 0; at < index; ++at) before += weights[at];
+		const int32_t left = row.X + static_cast<int32_t>(static_cast<float>(row.W) * before / weightSum);
+		const int32_t right = row.X + static_cast<int32_t>(static_cast<float>(row.W) * (before + weights[index]) / weightSum);
+		return rect{ left, row.Y, right - left, row.H };
+	};
+
+	if (isServer) {
+		const nv::string header[] = { "File", "Client", "Way", "Progress", "Size", "Rate", "State", "" };
+		Cells(m_Ui, content.TakeTop(rowHeight), header, weights, colors.TextDim, m_Fonts.Small);
+	}
+	else {
+		const nv::string header[] = { "File", "Way", "Progress", "Size", "Rate", "State", "" };
+		Cells(m_Ui, content.TakeTop(rowHeight), header, weights, colors.TextDim, m_Fonts.Small);
+	}
+	const nv::string none = "\xE2\x80\x94";
+	for (const app::transfer_status* each : shown) {
+		const app::transfer_status& status = *each;
+		const rect row = content.TakeTop(rowHeight);
+		const bool isSend = status.Direction == app::transfer_direction::SEND;
+		const char* way = isServer ? (isSend ? (status.IsPeerStarted ? "download" : "push") : "upload")
+								   : (isSend ? "upload" : status.IsPeerStarted ? "pushed" : "download");
+		const double fraction = status.Size != 0 ? static_cast<double>(status.Done) / static_cast<double>(status.Size)
+			: status.State == app::transfer_state::DONE ? 1.0 : 0.0;
+		nv::string state;
+		color stateColor = colors.Text;
+		switch (status.State) {
+			case app::transfer_state::QUEUED:
+				state = status.Error == app::transfer_error::BUSY ? "busy, tried again"
+					: status.Error == app::transfer_error::INTERRUPTED ? "waits to join again" : "queued";
+				stateColor = colors.TextDim;
+				break;
+			case app::transfer_state::STARTING: state = "starting"; break;
+			case app::transfer_state::ACTIVE:
+				state = status.ResumedAt != 0 ? nv::string::Format<"%.0^ \\%, resumed">(fraction * 100) : nv::string::Format<"%.0^ \\%">(fraction * 100);
+				break;
+			case app::transfer_state::DONE:
+				state = status.Attempts > 1 ? nv::string::Format<"done, %^ tries">(status.Attempts) : nv::string("done");
+				stateColor = colors.Good;
+				break;
+			case app::transfer_state::FAILED:
+				state = app::NameOf(status.Error);
+				stateColor = status.Error == app::transfer_error::CANCELLED ? colors.TextDim : colors.Bad;
+				break;
+		}
+		const nv::string size = status.Size != 0 || status.State >= app::transfer_state::ACTIVE ? FormatBytes(static_cast<double>(status.Size)) : none;
+		const nv::string rate = status.State == app::transfer_state::ACTIVE ? FormatRate(status.Rate) : none;
+		if (isServer) {
+			const nv::string cells[] = { nv::string(status.Name),
+				status.Peer.empty() ? nv::string::Format<"#%^">(status.ClientId) : nv::string(status.Peer), way, "", size, rate };
+			Cells(m_Ui, row, cells, weights, colors.Text, m_Fonts.Text);
+		}
+		else {
+			const nv::string cells[] = { nv::string(status.Name), way, "", size, rate };
+			Cells(m_Ui, row, cells, weights, colors.Text, m_Fonts.Text);
+		}
+		m_Canvas.Text(m_Fonts.Text, cellOf(row, weights.size() - 2).Shrink(m_Ui.Px(6), 0), state, stateColor, align::RIGHT);
+
+		const rect bar = cellOf(row, progressCell).Shrink(m_Ui.Px(6), m_Ui.Px(10));
+		const float radius = static_cast<float>(bar.H) / 2;
+		m_Canvas.FillRounded(bar, radius, colors.Field);
+		const color fill = status.State == app::transfer_state::DONE ? colors.Good
+			: status.State == app::transfer_state::FAILED ? colors.Bad
+			: status.State == app::transfer_state::QUEUED ? colors.TextDim : colors.Accent;
+		const int32_t filled = static_cast<int32_t>(static_cast<double>(bar.W) * std::clamp(fraction, 0.0, 1.0));
+		if (filled > 0) m_Canvas.FillRounded({ bar.X, bar.Y, std::max(filled, bar.H), bar.H }, radius, fill);
+
+		if (!isFinished(status) && (join != nullptr || server != nullptr)) {
+			m_Ui.PushId((static_cast<uint64_t>(status.ClientId) << 32) | status.Id);
+			if (m_Ui.Button(cellOf(row, weights.size() - 1).Shrink(m_Ui.Px(3)), "Cancel", button_style::FLAT)) {
+				if (join != nullptr) join->CancelTransfer(status.Id);
+				else server->CancelTransfer(status.ClientId, status.Id);
+				m_LastFetchUs = 0;
+			}
+			m_Ui.PopId();
+		}
+	}
+	if (total > shown.size()) {
+		m_Canvas.Text(m_Fonts.Small, content.TakeTop(rowHeight).Shrink(m_Ui.Px(6), 0),
+			nv::string::Format<"and %^ more ended">(total - shown.size()), colors.TextDim);
 	}
 	return area.Bottom();
 }

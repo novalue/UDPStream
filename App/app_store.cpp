@@ -43,6 +43,15 @@ std::filesystem::path ConfigDirectory() {
 	return std::filesystem::is_directory(directory, error) ? directory : std::filesystem::path{};
 }
 
+std::filesystem::path FilesDirectory() {
+#ifdef _WIN32
+	const std::filesystem::path home = EnvironmentPath("USERPROFILE");
+#else
+	const std::filesystem::path home = EnvironmentPath("HOME");
+#endif
+	return home.empty() ? std::filesystem::path{} : home / "nvnet";
+}
+
 std::string ToHex(std::span<const uint8_t> bytes) {
 	static constexpr char Digits[] = "0123456789abcdef";
 	std::string text(bytes.size() * 2, '0');

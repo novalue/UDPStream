@@ -18,6 +18,7 @@
 #include "app_stats.h"
 #include "app_store.h"
 #include "app_traffic.h"
+#include "app_transfer.h"
 #include "network_client.h"
 
 namespace app {
@@ -39,6 +40,14 @@ struct join_config {
 	net::crypto::public_key Identity{};
 	// Null: every server is trusted at each first contact, and nothing is remembered.
 	known_hosts* Hosts = nullptr;
+	// Files: uploaded from UploadDir, downloaded and pushed into DownloadDir; created when missing. Empty: not that way.
+	std::filesystem::path UploadDir;
+	std::filesystem::path DownloadDir;
+	// Started once joined: files of UploadDir to upload, and of the server's upload folder to download.
+	std::vector<std::string> Uploads;
+	std::vector<std::string> Downloads;
+	// Ask for the server's files once joined.
+	bool IsListing = false;
 };
 
 enum class join_state : uint8_t {
@@ -101,7 +110,22 @@ public:
 	void Histograms(join_histograms& output) const;
 	void ClearHistograms() noexcept { m_IsClearRequested = true; }
 
+	// Files. They wait while not joined, and those interrupted start again, resuming, once joined again. Ids, 0 with error.
+	uint32_t Upload(std::string_view name, std::string& error);
+	uint32_t Download(std::string_view name, std::string& error);
+	bool CancelTransfer(uint32_t id);
+	void ClearFinishedTransfers();
+	void Transfers(std::vector<transfer_status>& output) const;
+	// True while a transfer is not finished.
+	bool IsTransferring() const;
+	// The server's upload folder, in RemoteFiles once it answers.
+	void RequestFileList();
+	remote_files RemoteFiles() const;
+	transfer_folders Folders() const;
+
 private:
+	std::shared_ptr<transfer_link> Link() const;
+
 	void OnConnected(net::client& owner, uint32_t clientId) override;
 	void OnMessage(net::client& owner, net::message& received) override;
 	void OnDisconnected(net::client& owner, net::close_reason reason, bool isReconnecting) override;
@@ -132,6 +156,8 @@ private:
 	uint64_t m_TrafficSent = 0;
 	uint64_t m_StartUs = 0;
 	uint64_t m_LastSampleUs = 0;
+	// The session's round trip at the last sample, for the transfers' window.
+	uint64_t m_RttUs = 0;
 	// The samples since the last report.
 	std::vector<sample> m_Unreported;
 	uint64_t m_LastReportUs = 0;
@@ -147,6 +173,8 @@ private:
 	uint64_t m_TrafficVersionSeen = 0;
 	history m_History;
 	join_histograms m_Histograms;
+	// Made by Start, kept until the next.
+	std::shared_ptr<transfer_link> m_Transfers;
 };
 
 } // namespace app

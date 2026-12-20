@@ -16,7 +16,9 @@ add_library(nvnet_app STATIC
 	app_store.h
 	app_timer.h
 	app_traffic.cpp
-	app_traffic.h)
+	app_traffic.h
+	app_transfer.cpp
+	app_transfer.h)
 target_include_directories(nvnet_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nvnet_app PUBLIC nvnet PRIVATE nvnet_warnings)
 if(WIN32)

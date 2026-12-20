@@ -957,19 +957,34 @@ bool server::Disconnect(uint32_t clientId, close_reason reason) {
 	return true;
 }
 
-bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed) {
-	const bool isSendable = type == data_type::AUDIO || type == data_type::VIDEO || type == data_type::RAW || type == data_type::COMMAND;
-	if (!isSendable) return false;
-	const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId);
+// send(link, isFlushed) on the client's link, when connected.
+template <typename state_type, typename send_type>
+static bool SendTo(state_type& owner, uint32_t clientId, bool isFlushed, const send_type& send) {
+	const std::shared_ptr<detail::session_entry> entry = owner.FindShared(clientId);
 	if (!entry) return false;
 	const udp_batch::locked_scope sending(entry->Lock, entry->Batch);
 	if (!entry->Session) return false;
 	const session_state state = entry->Session->State();
 	if (state != session_state::CONNECTED && state != session_state::MIGRATING) return false;
-	session_link& link = entry->Session->Link();
 	// The handler's answers wait for it to return.
-	isFlushed = isFlushed && !entry->IsCorked;
-	return type == data_type::COMMAND ? link.SendReliable(data, NowUs(), isFlushed) : link.Send(type, data, NowUs(), isFlushed);
+	return send(entry->Session->Link(), isFlushed && !entry->IsCorked);
+}
+
+bool server::Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed) {
+	const bool isSendable = type == data_type::AUDIO || type == data_type::VIDEO || type == data_type::RAW || type == data_type::COMMAND;
+	if (!isSendable) return false;
+	return SendTo(*m_State, clientId, isFlushed, [&](session_link& link, bool isLinkFlushed) {
+		return type == data_type::COMMAND ? link.SendReliable(data, NowUs(), isLinkFlushed) : link.Send(type, data, NowUs(), isLinkFlushed);
+	});
+}
+
+bool server::SendBulk(uint32_t clientId, std::span<const uint8_t> data, bool isFlushed) {
+	if (const std::shared_ptr<detail::session_entry> entry = m_State->FindShared(clientId)) {
+		if (entry->Connection && entry->Connection->Stats().QueuedBytes >= BulkStreamQueueLimit) return false;
+	}
+	return SendTo(*m_State, clientId, isFlushed, [&](session_link& link, bool isLinkFlushed) {
+		return link.SendReliable(data, NowUs(), isLinkFlushed, true);
+	});
 }
 
 bool server::Flush(uint32_t clientId) {
@@ -1021,6 +1036,7 @@ bool server::SessionStats(uint32_t clientId, session_stats& stats) const {
 	const session_link& link = entry->Session->Link();
 	stats.Link = link.Stats();
 	stats.RttUs = link.RttUs();
+	stats.HasRtt = link.HasRttSample();
 	return true;
 }
 

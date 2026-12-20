@@ -151,6 +151,7 @@ struct client_core final : io_handler, link_host {
 	bool Connect(std::span<const uint8_t> credentials);
 	void Disconnect();
 	bool Send(data_type type, std::span<const uint8_t> data, bool isFlushed);
+	bool SendBulk(std::span<const uint8_t> data, bool isFlushed);
 	bool Flush();
 	uint32_t Poll(uint32_t maxCalls, uint32_t maxWaitMs);
 	uint32_t RunIo(uint32_t maxWaitMs);
@@ -247,6 +248,13 @@ bool client_core::Send(data_type type, std::span<const uint8_t> data, bool isFlu
 	return IsReliable(type) ? Link->SendReliable(data, nowUs, isFlushed) : Link->Send(type, data, nowUs, isFlushed);
 }
 
+bool client_core::SendBulk(std::span<const uint8_t> data, bool isFlushed) {
+	const udp_batch::locked_scope sending(Lock, Batch);
+	if (!Link) return false;
+	if (Tcp && Tcp->Stats().QueuedBytes >= BulkStreamQueueLimit) return false;
+	return Link->SendReliable(data, NowUs(), isFlushed && !IsCorked, true);
+}
+
 bool client_core::Flush() {
 	const udp_batch::locked_scope sending(Lock, Batch);
 	if (!Link) return false;
@@ -311,6 +319,7 @@ client_stats client_core::Stats() {
 	if (Link) {
 		stats.Link = Link->Stats();
 		stats.RttUs = Link->RttUs();
+		stats.HasRtt = Link->HasRttSample();
 	}
 	stats.MessagesDropped = MessagesDropped.load(std::memory_order_relaxed);
 	stats.Reconnects = Reconnects;
@@ -760,6 +769,10 @@ void client::Disconnect() {
 
 bool client::Send(data_type type, std::span<const uint8_t> data, bool isFlushed) {
 	return m_State->Send(type, data, isFlushed);
+}
+
+bool client::SendBulk(std::span<const uint8_t> data, bool isFlushed) {
+	return m_State->SendBulk(data, isFlushed);
 }
 
 bool client::Flush() {

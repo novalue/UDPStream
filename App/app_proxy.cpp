@@ -24,6 +24,17 @@ namespace app {
 
 // A packet lost again after this many resends resets its connection, as TCP gives up.
 static constexpr uint32_t MaxResends = 8;
+// The kernel's receive buffer of the relayed connections: while a stream is paused, the system holds no more than this
+// ahead of the bottleneck's queue, which would otherwise outgrow QueueMs.
+static constexpr uint32_t RelayReceiveBufferSize = 32 << 10;
+
+static net::io_config RelayIoConfig() noexcept {
+	net::io_config config;
+	config.TcpReceiveBufferSize = RelayReceiveBufferSize;
+	// The path emulated: the system's buffering, as a router behind it would see.
+	config.TcpUnsentLimit = 0;
+	return config;
+}
 
 struct proxy::stream {
 	std::shared_ptr<net::tcp_connection> Client;
@@ -101,7 +112,7 @@ struct proxy::state {
 	uint32_t Rebinds = 0;
 	uint64_t NextExpiryUs = 0;
 
-	explicit state(proxy& owner) : Loop(owner, Pool) {}
+	explicit state(proxy& owner) : Loop(owner, Pool, RelayIoConfig()) {}
 
 	path& PathOf(uint32_t at, size_t index) noexcept { return Entrances[at].IsOwn ? Entrances[at].Paths[index] : Paths[index]; }
 	const path& PathOf(uint32_t at, size_t index) const noexcept {

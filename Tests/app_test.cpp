@@ -5,6 +5,7 @@
 #include "app_local.h"
 #include "app_stats.h"
 #include "app_traffic.h"
+#include "app_transfer.h"
 #include "network_protocol.h"
 #include "network_socket.h"
 
@@ -12,6 +13,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -978,7 +981,240 @@ static void TestProxyEntrances() {
 	relay.Stop();
 }
 
+// ==================================================================================================================== files
+
+static void TestFileNames() {
+	std::printf("file names: a name alone, valid on Windows and Linux\n");
+	for (const std::string_view name : { "a.bin", "report 2024.txt", ".hidden", "conf.d", "icon", "COM0", "LPT10", "\xC3\xA9t\xC3\xA9.txt", "\xF0\x9F\x98\x80" }) {
+		CHECK(IsValidFileName(name));
+	}
+	const std::string tooLong(MaxFileNameSize + 1, 'a');
+	for (const std::string_view name : { std::string_view(), std::string_view("."), std::string_view(".."), std::string_view("../a"), std::string_view("a/b"),
+			 std::string_view("a\\b"), std::string_view("c:a"), std::string_view("a?"), std::string_view("a*"), std::string_view("a|b"),
+			 std::string_view("a\"b"), std::string_view("a<b"), std::string_view("a."), std::string_view("a "), std::string_view("a\tb"),
+			 std::string_view("a\x7F"), std::string_view("CON"), std::string_view("nul.txt"), std::string_view("Com1"), std::string_view("lpt9.log"),
+			 std::string_view("aux .txt"), std::string_view("\xC3"), std::string_view("\xC0\xAF"), std::string_view("\xED\xA0\x80"),
+			 std::string_view("\xF4\x90\x80\x80"), std::string_view(tooLong) }) {
+		CHECK(!IsValidFileName(name));
+	}
+	CHECK(IsValidFileName(std::string(MaxFileNameSize, 'a')));
+}
+
+static std::filesystem::path TestFolder(const char* name) {
+	std::random_device random;
+	const std::filesystem::path folder = std::filesystem::temp_directory_path() / nv::string::Format<"nvnet_%^_%^">(name, random()).View();
+	std::error_code error;
+	std::filesystem::remove_all(folder, error);
+	return folder;
+}
+
+static std::vector<uint8_t> WriteRandomFile(const std::filesystem::path& path, size_t size, uint32_t seed) {
+	std::vector<uint8_t> bytes(size);
+	std::mt19937 random(seed);
+	for (uint8_t& byte : bytes) byte = static_cast<uint8_t>(random());
+	std::filesystem::create_directories(path.parent_path());
+	std::ofstream output(path, std::ios::binary | std::ios::trunc);
+	output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	return bytes;
+}
+
+static std::vector<uint8_t> ReadFile(const std::filesystem::path& path) {
+	std::ifstream input(path, std::ios::binary);
+	return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+// The last with that name and direction.
+static const transfer_status* FindTransfer(const std::vector<transfer_status>& transfers, std::string_view name, transfer_direction direction) {
+	const transfer_status* found = nullptr;
+	for (const transfer_status& status : transfers) {
+		if (status.Name == name && status.Direction == direction) found = &status;
+	}
+	return found;
+}
+
+static bool IsState(const transfer_status* status, transfer_state state, transfer_error error = transfer_error::NONE) {
+	return status != nullptr && status->State == state && status->Error == error;
+}
+
+static void TestFileTransfers(net::transport_type transport) {
+	const bool isUdp = transport == net::transport_type::UDP;
+	std::printf("files, %s: upload, download, push on joining and later, the server's list, refusals\n", isUdp ? "UDP" : "TCP");
+	const std::filesystem::path root = TestFolder("files");
+	const std::vector<uint8_t> served = WriteRandomFile(root / "server" / "up" / "served.bin", 700'000, 1);
+	const std::vector<uint8_t> pushed = WriteRandomFile(root / "server" / "up" / "pushed.bin", 300'000, 2);
+	const std::vector<uint8_t> uploaded = WriteRandomFile(root / "client" / "up" / "upload.bin", 900'000, 3);
+	WriteRandomFile(root / "client" / "up" / "huge.bin", 1'200'000, 4);
+	const std::vector<uint8_t> empty = WriteRandomFile(root / "client" / "up" / "empty.bin", 0, 5);
+
+	event_log log;
+	host server(log);
+	host_config config;
+	config.BindHost = "127.0.0.1";
+	config.Port = 0;
+	config.UploadDir = root / "server" / "up";
+	config.DownloadDir = root / "server" / "down";
+	config.MaxFileSize = 1'000'000;
+	config.PushOnJoin = { "pushed.bin" };
+	std::string error;
+	CHECK(server.Start(config, g_Identity, error));
+	CHECK(std::filesystem::is_directory(config.DownloadDir));
+	if (!server.IsRunning()) return;
+
+	join_config joinConfig = MakeJoinConfig(transport, "files", server.IdentityKey());
+	joinConfig.Traffic.IsEnabled = false;
+	joinConfig.Address = isUdp ? server.UdpAddress() : server.TcpAddress();
+	joinConfig.UploadDir = root / "client" / "up";
+	joinConfig.DownloadDir = root / "client" / "down";
+	joinConfig.Uploads = { "absent.bin" };
+	joiner join(log);
+	CHECK(!join.Start(joinConfig, error) && error.find("absent.bin") != std::string::npos);
+	joinConfig.Uploads = { "upload.bin", "huge.bin", "empty.bin" };
+	joinConfig.Downloads = { "served.bin", "missing.bin" };
+	joinConfig.IsListing = true;
+	CHECK(join.Start(joinConfig, error));
+	CHECK(join.Upload("../escape.bin", error) == 0 && join.Download("a/b", error) == 0);
+
+	std::vector<transfer_status> transfers;
+	// The push starts at the server's next pump: six transfers, all ended.
+	const auto isSettled = [&] {
+		join.Transfers(transfers);
+		return join.Status().State == join_state::CONNECTED && transfers.size() == 6 && !join.IsTransferring() && join.RemoteFiles().IsKnown;
+	};
+	CHECK(WaitUntil(isSettled, std::chrono::seconds(20)));
+	join.Transfers(transfers);
+	CHECK(transfers.size() == 6);
+	CHECK(IsState(FindTransfer(transfers, "upload.bin", transfer_direction::SEND), transfer_state::DONE));
+	CHECK(IsState(FindTransfer(transfers, "empty.bin", transfer_direction::SEND), transfer_state::DONE));
+	CHECK(IsState(FindTransfer(transfers, "huge.bin", transfer_direction::SEND), transfer_state::FAILED, transfer_error::TOO_LARGE));
+	CHECK(IsState(FindTransfer(transfers, "served.bin", transfer_direction::RECEIVE), transfer_state::DONE));
+	CHECK(IsState(FindTransfer(transfers, "missing.bin", transfer_direction::RECEIVE), transfer_state::FAILED, transfer_error::NOT_FOUND));
+	const transfer_status* push = FindTransfer(transfers, "pushed.bin", transfer_direction::RECEIVE);
+	CHECK(IsState(push, transfer_state::DONE) && push->IsPeerStarted && push->Size == pushed.size());
+	CHECK(ReadFile(config.DownloadDir / "upload.bin") == uploaded);
+	CHECK(std::filesystem::exists(config.DownloadDir / "empty.bin") && ReadFile(config.DownloadDir / "empty.bin").empty());
+	CHECK(!std::filesystem::exists(config.DownloadDir / "huge.bin"));
+	CHECK(ReadFile(joinConfig.DownloadDir / "served.bin") == served);
+	CHECK(ReadFile(joinConfig.DownloadDir / "pushed.bin") == pushed);
+
+	const remote_files files = join.RemoteFiles();
+	CHECK(files.Error == transfer_error::NONE && files.Files.size() == 2);
+	if (files.Files.size() == 2) {
+		CHECK(files.Files[0].Name == "pushed.bin" && files.Files[0].Size == pushed.size());
+		CHECK(files.Files[1].Name == "served.bin" && files.Files[1].Size == served.size());
+	}
+
+	// The server's side, named after the client.
+	server.Transfers(transfers);
+	const transfer_status* upload = FindTransfer(transfers, "upload.bin", transfer_direction::RECEIVE);
+	CHECK(IsState(upload, transfer_state::DONE) && upload->Peer == "files" && upload->ClientId == join.Status().ClientId && upload->IsPeerStarted);
+	CHECK(IsState(FindTransfer(transfers, "huge.bin", transfer_direction::RECEIVE), transfer_state::FAILED, transfer_error::TOO_LARGE));
+	const transfer_status* serverPush = FindTransfer(transfers, "pushed.bin", transfer_direction::SEND);
+	CHECK(IsState(serverPush, transfer_state::DONE) && !serverPush->IsPeerStarted);
+
+	// Pushed later, over the copy the client has.
+	WriteRandomFile(config.UploadDir / "served.bin", 400'000, 6);
+	const std::vector<uint8_t> changed = ReadFile(config.UploadDir / "served.bin");
+	CHECK(server.Push(join.Status().ClientId, "served.bin", error) != 0);
+	CHECK(server.Push(join.Status().ClientId, "nothing.bin", error) == 0 && server.Push(12345, "served.bin", error) == 0);
+	// The status, not the file: reading it while it is replaced would fail the rename on Windows.
+	CHECK(WaitUntil([&] { join.Transfers(transfers); return transfers.size() == 7 && !join.IsTransferring(); }, std::chrono::seconds(10)));
+	join.Transfers(transfers);
+	const transfer_status* later = FindTransfer(transfers, "served.bin", transfer_direction::RECEIVE);
+	CHECK(IsState(later, transfer_state::DONE) && later->IsPeerStarted);
+	CHECK(ReadFile(joinConfig.DownloadDir / "served.bin") == changed);
+
+	join.Stop();
+	server.Stop();
+	std::error_code removeError;
+	std::filesystem::remove_all(root, removeError);
+}
+
+static void TestTransferResume() {
+	std::printf("files, TCP behind a 2 MB/s proxy: resumed after the clients join again, the same file one at a time, cancelled\n");
+	const std::filesystem::path root = TestFolder("resume");
+	const std::vector<uint8_t> served = WriteRandomFile(root / "server" / "up" / "served.bin", 3'000'000, 11);
+	const std::vector<uint8_t> same = WriteRandomFile(root / "a" / "up" / "same.bin", 1'500'000, 12);
+	WriteRandomFile(root / "b" / "up" / "same.bin", 1'500'000, 12);
+	WriteRandomFile(root / "b" / "up" / "cancel.bin", 4'000'000, 13);
+
+	event_log log;
+	proxy front;
+	host server(log);
+	host_config config;
+	config.BindHost = "127.0.0.1";
+	config.Port = 0;
+	config.UploadDir = root / "server" / "up";
+	config.DownloadDir = root / "server" / "down";
+	impairment narrow;
+	narrow.BandwidthKbps = 16'000;
+	std::string error;
+	CHECK(StartBehindProxy(server, front, config, narrow, narrow, g_Identity, error));
+	if (!server.IsRunning()) return;
+
+	std::unique_ptr<joiner> joins[2];
+	for (int index = 0; index < 2; ++index) {
+		const char* name = index == 0 ? "a" : "b";
+		join_config joinConfig = MakeJoinConfig(net::transport_type::TCP, name, server.IdentityKey());
+		joinConfig.Traffic.IsEnabled = false;
+		joinConfig.Address = front.Address();
+		joinConfig.UploadDir = root / name / "up";
+		joinConfig.DownloadDir = root / name / "down";
+		joinConfig.Uploads = { "same.bin" };
+		if (index == 0) joinConfig.Downloads = { "served.bin" };
+		else joinConfig.Uploads.push_back("cancel.bin");
+		joins[index] = std::make_unique<joiner>(log);
+		CHECK(joins[index]->Start(joinConfig, error));
+	}
+	joiner& first = *joins[0];
+	joiner& second = *joins[1];
+	std::vector<transfer_status> transfers;
+	const auto progress = [&](joiner& join, std::string_view name, transfer_direction direction) {
+		join.Transfers(transfers);
+		const transfer_status* status = FindTransfer(transfers, name, direction);
+		return status != nullptr ? status->Done : 0;
+	};
+
+	CHECK(WaitUntil([&] { return progress(second, "cancel.bin", transfer_direction::SEND) >= 256'000; }, std::chrono::seconds(20)));
+	second.Transfers(transfers);
+	const transfer_status* cancelled = FindTransfer(transfers, "cancel.bin", transfer_direction::SEND);
+	CHECK(cancelled != nullptr && second.CancelTransfer(cancelled->Id));
+
+	CHECK(WaitUntil([&] { return progress(first, "served.bin", transfer_direction::RECEIVE) >= 1'000'000; }, std::chrono::seconds(20)));
+	front.Rebind();
+	CHECK(WaitUntil([&] {
+		return first.Status().Reconnects >= 1 && second.Status().Reconnects >= 1 && !first.IsTransferring() && !second.IsTransferring();
+	}, std::chrono::seconds(60)));
+
+	first.Transfers(transfers);
+	const transfer_status* download = FindTransfer(transfers, "served.bin", transfer_direction::RECEIVE);
+	CHECK(IsState(download, transfer_state::DONE) && download->Attempts >= 2 && download->ResumedAt >= 1'000'000);
+	if (download != nullptr) std::printf("  download resumed at %llu of %llu in attempt %u\n", static_cast<unsigned long long>(download->ResumedAt),
+		static_cast<unsigned long long>(download->Size), download->Attempts);
+	CHECK(IsState(FindTransfer(transfers, "same.bin", transfer_direction::SEND), transfer_state::DONE));
+	second.Transfers(transfers);
+	CHECK(IsState(FindTransfer(transfers, "same.bin", transfer_direction::SEND), transfer_state::DONE));
+	CHECK(IsState(FindTransfer(transfers, "cancel.bin", transfer_direction::SEND), transfer_state::FAILED, transfer_error::CANCELLED));
+	CHECK(ReadFile(root / "a" / "down" / "served.bin") == served);
+	CHECK(ReadFile(config.DownloadDir / "same.bin") == same);
+	// One waited for the other: the server refused it busy, once at least.
+	CHECK(HasEvent(log, "same.bin by") && HasEvent(log, "failed: busy"));
+	CHECK(HasEvent(log, "resumes at"));
+	// The cancelled upload's partial file is kept, not moved into place.
+	std::error_code sizeError;
+	CHECK(!std::filesystem::exists(config.DownloadDir / "cancel.bin"));
+	CHECK(std::filesystem::file_size(config.DownloadDir / ".nvnet-partial" / "data" / "cancel.bin", sizeError) >= 256'000 && !sizeError);
+	server.Transfers(transfers);
+	CHECK(IsState(FindTransfer(transfers, "cancel.bin", transfer_direction::RECEIVE), transfer_state::FAILED, transfer_error::CANCELLED));
+
+	for (std::unique_ptr<joiner>& join : joins) join->RequestStop();
+	for (std::unique_ptr<joiner>& join : joins) join->Stop();
+	StopBehindProxy(server, front);
+	std::error_code removeError;
+	std::filesystem::remove_all(root, removeError);
+}
+
 int main() {
+	TestFileNames();
 	TestHistogramMerge();
 	TestTotalsSum();
 	TestClientCount();
@@ -997,6 +1233,9 @@ int main() {
 	TestLocalClientImpairment();
 	TestLocalClients(net::transport_type::UDP);
 	TestLocalClients(net::transport_type::TCP);
+	TestFileTransfers(net::transport_type::UDP);
+	TestFileTransfers(net::transport_type::TCP);
+	TestTransferResume();
 	if (g_Failures != 0) std::printf("%d FAILURES\n", g_Failures);
 	else std::printf("all passed\n");
 	return g_Failures == 0 ? 0 : 1;

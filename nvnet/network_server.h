@@ -125,6 +125,8 @@ struct server_stats {
 struct session_stats {
 	link_stats Link;
 	uint64_t RttUs = 0;
+	// RttUs is measured: before, it is the configured InitialRttMs.
+	bool HasRtt = false;
 };
 
 namespace detail {
@@ -155,11 +157,15 @@ public:
 	bool Reject(uint32_t clientId, close_reason reason = close_reason::AUTH_REJECTED);
 	// Closes the session, telling the client why. False when the client is unknown or closed already.
 	bool Disconnect(uint32_t clientId, close_reason reason = close_reason::KICKED);
-	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order. False when the client is unknown or not
-	// connected, for another type, or as session_link::Send and SendReliable refuse it.
+	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order with the other COMMANDs sent here. False when the
+	// client is unknown or not connected, for another type, or as session_link::Send and SendReliable refuse it.
 	// Not flushed (isFlushed false), the message waits to share a datagram with the next ones, until Flush, a datagram
 	// full, or the next Tick. From a handler call for this client it always waits, and is sent when the call returns.
 	bool Send(uint32_t clientId, data_type type, std::span<const uint8_t> data, bool isFlushed = true);
+	// A COMMAND of low priority, for bulk data such as a file: see session_link::SendReliable. In order with the other bulk
+	// ones; over UDP a COMMAND sent by Send after it may arrive first. Over TCP, false while the connection holds
+	// BulkStreamQueueLimit bytes.
+	bool SendBulk(uint32_t clientId, std::span<const uint8_t> data, bool isFlushed = true);
 	// Sends the messages waiting for the client. False when the client is unknown or closed.
 	bool Flush(uint32_t clientId);
 

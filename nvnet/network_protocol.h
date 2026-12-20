@@ -8,8 +8,9 @@
 //
 // Frames: a Type byte (the data_type, and FragmentedFrameBit for a fragment) and the Size of the data, then:
 //   CONTROL, AUTH                      nothing                         3 bytes before the data
-//   AUDIO, VIDEO, RAW, COMMAND         Sequence                        7 bytes
+//   AUDIO, VIDEO, RAW                  Sequence                        7 bytes
 //   ... a fragment                     Sequence, FragmentIndex, Count  11 bytes
+//   COMMAND                            the same, then OrderGap         9 or 13 bytes
 // A packet without frames carries only the acknowledgements of its header.
 //
 // Channels (frame Type):
@@ -25,8 +26,10 @@
 //            yet may take the key the CHALLENGE gives, and pin it from then on (trust on first use).
 //   CONTROL  session upkeep, first data byte is a control_type: HEARTBEAT, DISCONNECT, PROBE, PROBE_ACK, ...
 //   AUDIO, VIDEO, RAW  unreliable: a message missing a fragment is dropped.
-//   COMMAND  reliable and ordered: over UDP, resent until acknowledged by Ack/AckBits, which every packet carries; over
-//            TCP, sent once.
+//   COMMAND  reliable and ordered: over UDP, resent until acknowledged by Ack/AckBits, which every packet carries, or for
+//            those further by RECEIVED; over TCP, sent once. Ordered per lane: OrderGap counts back to the previous
+//            COMMAND of the same lane, the one it is delivered after, so a COMMAND does not wait for a lost one of another
+//            lane (bulk data).
 //
 // Encryption: once the handshake made the session keys, every packet is sealed with ChaCha20-Poly1305 by the key of its
 // direction: the payload (the frames) is encrypted and followed by a PacketTagSize-byte tag, the header stays readable (the
@@ -52,7 +55,7 @@ static_assert(std::endian::native == std::endian::little, "The wire format is li
 
 // The bytes 'N' 'V' at the start of every datagram.
 inline constexpr uint16_t ProtocolMagic = 'N' | ('V' << 8);
-inline constexpr uint8_t ProtocolVersion = 5;
+inline constexpr uint8_t ProtocolVersion = 6;
 
 // Small enough to cross any IPv4 or IPv6 path without IP fragmentation (IPv6 guarantees 1280 bytes, minus headers).
 inline constexpr uint32_t MaxDatagramSize = 1200;
@@ -67,10 +70,13 @@ inline constexpr uint32_t MaxFramesSize = MaxPayloadSize - PacketTagSize;
 inline constexpr uint32_t FrameHeaderSize = 3;
 inline constexpr uint32_t SequencedFrameHeaderSize = 7;
 inline constexpr uint32_t FragmentFrameHeaderSize = 11;
+// Ends the header of a COMMAND frame.
+inline constexpr uint32_t OrderGapSize = 2;
+inline constexpr uint32_t MaxOrderGap = UINT16_MAX;
 // In a frame's Type byte.
 inline constexpr uint8_t FragmentedFrameBit = 0x80;
-// The data of each fragment but the last: a fragment fills a sealed packet.
-inline constexpr uint32_t MaxFragmentPayload = MaxFramesSize - FragmentFrameHeaderSize;
+// The data of each fragment but the last: a COMMAND fragment fills a sealed packet.
+inline constexpr uint32_t MaxFragmentPayload = MaxFramesSize - FragmentFrameHeaderSize - OrderGapSize;
 
 // The size of the keys and signature in the handshake.
 inline constexpr uint32_t PublicKeySize = 32;
@@ -150,12 +156,14 @@ struct frame {
 	// Position of this fragment in the message: FragmentIndex < FragmentCount, and FragmentCount is 1 when not split.
 	uint16_t FragmentIndex = 0;
 	uint16_t FragmentCount = 1;
+	// COMMAND: delivered after the COMMAND Sequence - OrderGap, 1 to MaxOrderGap.
+	uint16_t OrderGap = 1;
 	std::span<const uint8_t> Data;
 };
 
 constexpr uint32_t FrameSize(data_type type, bool isFragmented, size_t dataSize) noexcept {
 	const uint32_t headerSize = !IsSequenced(type) ? FrameHeaderSize : isFragmented ? FragmentFrameHeaderSize : SequencedFrameHeaderSize;
-	return headerSize + static_cast<uint32_t>(dataSize);
+	return headerSize + (IsReliable(type) ? OrderGapSize : 0) + static_cast<uint32_t>(dataSize);
 }
 
 // The largest frames fill a sealed packet.
@@ -227,6 +235,8 @@ enum class control_type : uint8_t {
 	UNKNOWN_SESSION = 5,
 	// Over UDP: which packets arrived and when, for the sender's congestion control (see network_congestion.h).
 	FEEDBACK = 6,
+	// Over UDP: COMMANDs received further than the header's AckBits reach, so the sender does not resend them.
+	RECEIVED = 7,
 };
 
 // Frame data is at any alignment, so these are packed and read with ReadPayload.
@@ -313,6 +323,13 @@ struct feedback_payload {
 	uint16_t Count = 0;
 };
 
+// Followed by a bitmap, trailing zero bytes left out: bit i (byte i / 8, bit i % 8) set when COMMAND FirstSequence + i was
+// received.
+struct received_payload {
+	control_type Type = control_type::RECEIVED;
+	uint32_t FirstSequence = 0;
+};
+
 #pragma pack(pop)
 
 static_assert(FrameHeaderSize + sizeof(hello_payload) == MaxPayloadSize);
@@ -357,6 +374,7 @@ inline uint32_t WriteFrame(std::span<uint8_t> out, const frame& value) noexcept 
 	const bool isFragmented = value.FragmentCount > 1;
 	const uint32_t size = FrameSize(value.Type, isFragmented, value.Data.size());
 	if (size > out.size() || value.Data.size() > UINT16_MAX) return 0;
+	if (IsReliable(value.Type) && value.OrderGap == 0) return 0;
 	uint8_t* cursor = out.data();
 	*cursor++ = static_cast<uint8_t>(static_cast<uint8_t>(value.Type) | (isFragmented ? FragmentedFrameBit : 0));
 	const uint16_t dataSize = static_cast<uint16_t>(value.Data.size());
@@ -370,13 +388,17 @@ inline uint32_t WriteFrame(std::span<uint8_t> out, const frame& value) noexcept 
 			std::memcpy(cursor + sizeof(value.FragmentIndex), &value.FragmentCount, sizeof(value.FragmentCount));
 			cursor += sizeof(value.FragmentIndex) + sizeof(value.FragmentCount);
 		}
+		if (IsReliable(value.Type)) {
+			std::memcpy(cursor, &value.OrderGap, sizeof(value.OrderGap));
+			cursor += sizeof(value.OrderGap);
+		}
 	}
 	if (!value.Data.empty()) std::memcpy(cursor, value.Data.data(), value.Data.size());
 	return size;
 }
 
 // Reads the frame at offset in frames and moves offset past it. False when malformed: an unknown type, a fragmented CONTROL
-// or AUTH, a fragment count below 2 or an index not below it, or a frame running past the end.
+// or AUTH, a fragment count below 2 or an index not below it, an OrderGap of 0, or a frame running past the end.
 inline bool ReadFrame(std::span<const uint8_t> frames, uint32_t& offset, frame& value) noexcept {
 	if (offset > frames.size() || frames.size() - offset < FrameHeaderSize) return false;
 	const size_t left = frames.size() - offset;
@@ -393,6 +415,11 @@ inline bool ReadFrame(std::span<const uint8_t> frames, uint32_t& offset, frame& 
 	value.Sequence = 0;
 	value.FragmentIndex = 0;
 	value.FragmentCount = 1;
+	value.OrderGap = 1;
+	if (IsReliable(value.Type)) {
+		std::memcpy(&value.OrderGap, cursor + headerSize - OrderGapSize, sizeof(value.OrderGap));
+		if (value.OrderGap == 0) return false;
+	}
 	if (IsSequenced(value.Type)) std::memcpy(&value.Sequence, cursor + FrameHeaderSize, sizeof(value.Sequence));
 	if (isFragmented) {
 		std::memcpy(&value.FragmentIndex, cursor + SequencedFrameHeaderSize, sizeof(value.FragmentIndex));

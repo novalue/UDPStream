@@ -549,7 +549,7 @@ static void TestPacking() {
 	sim.Client.Flush(sim.NowUs);
 	CHECK(!sim.Client.IsFlushPending());
 	auto sent = take(sim.ClientHost);
-	CHECK(sent.size() == 1 && sent[0].size() == HeaderSize + 3 * (SequencedFrameHeaderSize + 100) + SequencedFrameHeaderSize + 50 + PacketTagSize);
+	CHECK(sent.size() == 1 && sent[0].size() == HeaderSize + 3 * (SequencedFrameHeaderSize + 100) + FrameSize(data_type::COMMAND, false, 50) + PacketTagSize);
 	deliver(sent, sim.Server);
 	CHECK(deliveredMatch(from, { { data_type::RAW, Pattern(100, 0) }, { data_type::RAW, Pattern(100, 1) }, { data_type::RAW, Pattern(100, 2) },
 		{ data_type::COMMAND, Pattern(50, 9) } }));
@@ -585,7 +585,8 @@ static void TestPacking() {
 	CHECK(sim.Client.Send(data_type::AUDIO, Pattern(40, 6), sim.NowUs));
 	CHECK(sim.ClientHost.Contents.size() == 3 && sim.ClientHost.Contents[2].Type == data_type::VIDEO);
 	sent = take(sim.ClientHost);
-	CHECK(sent.size() == 3 && sent[0].size() == MaxDatagramSize && sent[1].size() == MaxDatagramSize);
+	// A VIDEO fragment leaves the byte a COMMAND fragment's OrderGap takes.
+	CHECK(sent.size() == 3 && sent[0].size() == MaxDatagramSize - OrderGapSize && sent[1].size() == MaxDatagramSize - OrderGapSize);
 	CHECK(sent[2].size() == HeaderSize + FragmentFrameHeaderSize + 100 + SequencedFrameHeaderSize + 40 + PacketTagSize);
 	deliver(sent, sim.Server);
 	CHECK(deliveredMatch(from, { { data_type::VIDEO, video }, { data_type::AUDIO, Pattern(40, 6) } }));
@@ -653,6 +654,24 @@ static void TestSignatureAndRtt() {
 	CHECK(sim.Server.IsIdle(sim.NowUs));
 }
 
+// The client's packets wait 3 s behind queued data: the server keeps signing with the old Signature that long.
+static void TestSignatureBehindQueue() {
+	std::printf("signature roll behind a 3 s queue\n");
+	session_config config;
+	config.IdleTimeoutMs = 60'000;
+	simulation sim(config);
+	sim.ToClient.LatencyUs = 30'000;
+	sim.ToServer.LatencyUs = 3'000'000;
+	const uint32_t first = sim.Server.Signature();
+	for (int step = 0; step < 1000; ++step) {
+		sim.Client.Send(data_type::AUDIO, Pattern(200, 1), sim.NowUs);
+		sim.Server.Send(data_type::AUDIO, Pattern(200, 2), sim.NowUs);
+		sim.Step(10'000);
+	}
+	CHECK(sim.Server.Signature() != first);
+	CHECK(sim.ServerStatuses[receive_status::BAD_SIGNATURE] == 0 && sim.ClientStatuses[receive_status::BAD_SIGNATURE] == 0);
+}
+
 static void TestMalformedAndControl() {
 	std::printf("malformed, too large, control\n");
 	session_config config;
@@ -681,7 +700,7 @@ static void TestMalformedAndControl() {
 	CHECK(craft(data_type::VIDEO, 4, 8, 9, MaxFragmentPayload) == receive_status::TOO_LARGE);   // a full last fragment passes 10'000
 	CHECK(craft(data_type::COMMAND, 1, 0, 6, MaxFragmentPayload) == receive_status::TOO_LARGE);   // 6 fragments > 5'000
 	CHECK(craft(data_type::COMMAND, 1, 0, 65, MaxFragmentPayload) == receive_status::TOO_LARGE);
-	CHECK(craft(data_type::COMMAND, 300, 0, 1, 10) == receive_status::MALFORMED);  // beyond the window
+	CHECK(craft(data_type::COMMAND, ReliableWindow + 1, 0, 1, 10) == receive_status::MALFORMED);  // beyond the window
 	CHECK(craft(data_type::COMMAND, 1, 0, 1, 10) == receive_status::ACCEPTED);
 	CHECK(craft(data_type::COMMAND, 1, 0, 1, 10) == receive_status::IGNORED);
 	// Not sealed: too short for a tag, or a tag that is the payload.
@@ -1198,6 +1217,13 @@ static void TestPacketMac() {
 	CHECK(inject(sim.Client, unknownSession(proposed, packet_flags::NONE, 1'000'000)) == receive_status::BAD_MAC);
 	CHECK(inject(sim.Server, unknownSession(proposed, packet_flags::NONE)) == receive_status::BAD_MAC);
 	sim.NowUs += 2'000'000;
+	// Kept until the server is seen signing with the new one, then for two heartbeats.
+	CHECK(inject(sim.Client, unknownSession(firstSignature, packet_flags::NONE)) == receive_status::UNKNOWN_SESSION);
+	sim.Server.Send(data_type::RAW, Pattern(10, 0), sim.NowUs);
+	CHECK(inject(sim.Client, TakeLast(sim.ServerHost)) == receive_status::ACCEPTED);
+	sim.NowUs += 1'900'000;
+	CHECK(inject(sim.Client, unknownSession(firstSignature, packet_flags::NONE)) == receive_status::UNKNOWN_SESSION);
+	sim.NowUs += 200'000;
 	CHECK(inject(sim.Client, unknownSession(firstSignature, packet_flags::NONE)) == receive_status::BAD_SIGNATURE);
 }
 
@@ -1852,6 +1878,158 @@ static void TestPacedQueues() {
 	}
 }
 
+// Bulk COMMANDs wait behind everything, RAW included, without timing out while they wait; another COMMAND passes them,
+// and they are refused past BulkReliableWindow in flight.
+static void TestPacedBulk() {
+	std::printf("pacing: bulk COMMANDs\n");
+	session_config config;
+	config.InitialSendRate = config.MaxSendRate = 100'000;
+	config.IdleTimeoutMs = 60'000;
+	config.ReliableTimeoutMs = 1000;
+
+	{
+		simulation sim(config, transport_type::UDP, true);
+		for (uint32_t index = 0; index < 30; ++index) CHECK(sim.Client.Send(data_type::RAW, Pattern(4000, index), sim.NowUs));
+		for (uint32_t index = 0; index < 3; ++index) CHECK(sim.Client.SendReliable(Pattern(4000, 100 + index), sim.NowUs, true, true));
+		CHECK(sim.Client.SendReliable(Pattern(50, 200), sim.NowUs));
+		for (uint32_t index = 30; index < 40; ++index) CHECK(sim.Client.Send(data_type::RAW, Pattern(4000, index), sim.NowUs));
+		bool isTimedOut = false;
+		for (int step = 0; step < 600; ++step) {
+			sim.Step(5000);
+			isTimedOut = isTimedOut || sim.Client.IsReliableTimedOut(sim.NowUs);
+		}
+		// 160 kB of RAW at 100 kB/s: the bulk waited 1.6 s, past ReliableTimeoutMs, before its first transmission.
+		CHECK(!isTimedOut && sim.Client.ReliableInFlight() == 0 && !sim.Client.HasQueued());
+		CHECK(sim.ServerHost.Delivered.size() == 44);
+		if (sim.ServerHost.Delivered.size() == 44) {
+			uint32_t rawCount = 0;
+			for (uint32_t index = 0; index < 41; ++index) {
+				const received_message& received = sim.ServerHost.Delivered[index];
+				if (received.Info.Type == data_type::RAW) ++rawCount;
+				else CHECK(received.Info.Sequence == 4 && received.Bytes == Pattern(50, 200));
+			}
+			CHECK(rawCount == 40);
+			for (uint32_t index = 0; index < 3; ++index) {
+				const received_message& received = sim.ServerHost.Delivered[41 + index];
+				CHECK(received.Info.Type == data_type::COMMAND && received.Info.Sequence == index + 1);
+				CHECK(received.Bytes == Pattern(4000, 100 + index));
+			}
+		}
+		CHECK(sim.Pool.BuffersInUse() == 0);
+	}
+	{   // Once sent, a bulk COMMAND times out as any other.
+		simulation sim(config, transport_type::UDP, true);
+		sim.ToServer.Loss = 1.0;
+		uint32_t accepted = 0;
+		while (accepted < ReliableWindow && sim.Client.SendReliable(Pattern(10, accepted), sim.NowUs, true, true)) ++accepted;
+		CHECK(accepted == BulkReliableWindow);
+		CHECK(sim.Client.SendReliable(Pattern(10, 0), sim.NowUs));
+		sim.Run(900'000, 10'000);
+		CHECK(!sim.Client.IsReliableTimedOut(sim.NowUs));
+		sim.Run(200'000, 10'000);
+		CHECK(sim.Client.IsReliableTimedOut(sim.NowUs));
+	}
+	{   // Over TCP, as any COMMAND.
+		simulation sim(config, transport_type::TCP, true);
+		CHECK(sim.Client.Send(data_type::RAW, Pattern(4000, 1), sim.NowUs));
+		CHECK(sim.Client.SendReliable(Pattern(4000, 2), sim.NowUs, true, true));
+		sim.Step(1000);
+		CHECK(sim.ServerHost.Delivered.size() == 2 && !sim.Client.HasQueued());
+	}
+}
+
+// Each lane (bulk or not) keeps its order, and a COMMAND lost in one does not hold the other back.
+static void TestReliableLanes() {
+	std::printf("reliable lanes\n");
+	session_config config;
+	config.ReliableTimeoutMs = 60'000;
+	config.IdleTimeoutMs = 60'000;
+	{
+		simulation sim(config);
+		sim.ToServer.LatencyUs = sim.ToClient.LatencyUs = 1000;
+		sim.ToServer.Loss = 1.0;
+		// No acknowledgement yet: nothing is resent before the check.
+		sim.ToClient.Loss = 1.0;
+		CHECK(sim.Client.SendReliable(Pattern(100, 1), sim.NowUs, true, true));
+		sim.Post(sim.ClientHost.Outbox, sim.ToServer);
+		sim.ToServer.Loss = 0.0;
+		CHECK(sim.Client.SendReliable(Pattern(50, 2), sim.NowUs));
+		CHECK(sim.Client.SendReliable(Pattern(100, 3), sim.NowUs, true, true));
+		CHECK(sim.Client.SendReliable(Pattern(50, 4), sim.NowUs));
+		sim.Run(5000);
+		const auto& delivered = sim.ServerHost.Delivered;
+		CHECK(delivered.size() == 2 && delivered[0].Info.Sequence == 2 && delivered[1].Info.Sequence == 4);
+		sim.ToClient.Loss = 0.0;
+		sim.Run(500'000);
+		CHECK(delivered.size() == 4 && sim.Client.ReliableInFlight() == 0);
+		if (delivered.size() == 4) {
+			CHECK(delivered[2].Info.Sequence == 1 && delivered[2].Bytes == Pattern(100, 1));
+			CHECK(delivered[3].Info.Sequence == 3 && delivered[3].Bytes == Pattern(100, 3));
+		}
+		CHECK(sim.Pool.BuffersInUse() == 0);
+	}
+	{   // Lossy, both lanes mixed: a bulk COMMAND every 1500 at first, further back than ReliableWindow, then every other.
+		simulation sim(config);
+		for (direction* path : { &sim.ToClient, &sim.ToServer }) {
+			path->Loss = 0.2;
+			path->LatencyUs = 5000;
+			path->JitterUs = 4000;
+		}
+		const uint32_t count = 4000;
+		const auto isBulk = [](uint32_t index) { return index % 1500 == 0 || (index >= 3000 && index % 2 == 0); };
+		uint32_t nextToSend = 0;
+		for (int step = 0; step < 600'000 && sim.ServerHost.Delivered.size() < count; ++step) {
+			while (nextToSend < count && sim.Client.SendReliable(Pattern(nextToSend % 7 * 300, nextToSend), sim.NowUs, true, isBulk(nextToSend))) {
+				++nextToSend;
+			}
+			sim.Step(1000);
+		}
+		CHECK(sim.ServerHost.Delivered.size() == count);
+		std::array<uint32_t, 2> lastOfLane{};
+		bool isLaneOrdered = true;
+		bool isPassed = false;
+		uint32_t highest = 0;
+		for (const received_message& received : sim.ServerHost.Delivered) {
+			const uint32_t index = received.Info.Sequence - 1;
+			uint32_t& last = lastOfLane[isBulk(index) ? 1 : 0];
+			isLaneOrdered = isLaneOrdered && received.Info.Sequence > last && received.Bytes == Pattern(index % 7 * 300, index);
+			last = received.Info.Sequence;
+			isPassed = isPassed || received.Info.Sequence < highest;
+			highest = (std::max)(highest, received.Info.Sequence);
+		}
+		CHECK(isLaneOrdered && isPassed);
+		sim.Run(5'000'000);
+		CHECK(sim.Client.ReliableInFlight() == 0 && sim.Pool.BuffersInUse() == 0);
+	}
+}
+
+// A COMMAND lost ahead of a nearly full window: RECEIVED acknowledges those past the reach of AckBits, only it is resent.
+static void TestReceived() {
+	std::printf("RECEIVED: a deep window, one COMMAND lost\n");
+	simulation sim;
+	sim.ToServer.LatencyUs = sim.ToClient.LatencyUs = 20'000;
+	uint32_t sent = 0;
+	for (; sent < 20; ++sent) CHECK(sim.Client.SendReliable(Pattern(100, sent), sim.NowUs));
+	sim.Run(200'000);
+	CHECK(sim.ServerHost.Delivered.size() == sent && sim.Client.Stats().Resends == 0);
+
+	sim.ToServer.Loss = 1.0;
+	CHECK(sim.Client.SendReliable(Pattern(100, sent++), sim.NowUs));
+	sim.Post(sim.ClientHost.Outbox, sim.ToServer);
+	sim.ToServer.Loss = 0.0;
+	while (sent < ReliableWindow && sim.Client.SendReliable(Pattern(100, sent), sim.NowUs)) ++sent;
+	CHECK(sent == ReliableWindow);
+	sim.Run(300'000);
+	CHECK(sim.ServerHost.Delivered.size() == sent && sim.Client.ReliableInFlight() == 0);
+	std::printf("  resends: %llu\n", static_cast<unsigned long long>(sim.Client.Stats().Resends));
+	CHECK(sim.Client.Stats().Resends == 1 && sim.Client.Stats().FastResends == 1);
+	bool isInOrder = true;
+	for (uint32_t index = 0; index < sim.ServerHost.Delivered.size(); ++index) {
+		isInOrder = isInOrder && sim.ServerHost.Delivered[index].Info.Sequence == index + 1;
+	}
+	CHECK(isInOrder && sim.Pool.BuffersInUse() == 0);
+}
+
 // The client keeps RAW waiting for the pacer, through a path of `bandwidth` with a 100 ms queue. Returns the microseconds
 // until the target rate reached half the bandwidth.
 static uint64_t RunStartup(const char* label, uint64_t bandwidth, uint64_t latencyUs, uint64_t stepUs) {
@@ -2054,8 +2232,11 @@ int main() {
 	TestReliable(0.5, 0.2, 50'000, 50'000, 500);
 	TestReliableLimits();
 	TestFastResend();
+	TestReliableLanes();
+	TestReceived();
 	TestPacking();
 	TestSignatureAndRtt();
+	TestSignatureBehindQueue();
 	TestMalformedAndControl();
 	TestPacketMac();
 	TestSessionLifecycle();
@@ -2067,6 +2248,7 @@ int main() {
 	TestFeedbackReports();
 	TestCongestionController();
 	TestPacedQueues();
+	TestPacedBulk();
 	TestPacedBottleneck();
 	TestStartup();
 	TestClockEstimator();

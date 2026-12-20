@@ -43,6 +43,13 @@ struct io_config {
 	// Linux: kernel buffer sizes of UDP sockets, 0 to keep the system's. Windows: the size of each socket's send ring (at
 	// least 256 KiB).
 	uint32_t UdpSocketBufferSize = 4 << 20;
+	// Kernel receive buffer of TCP connections, 0 to keep the system's, which grows with the rate. Fixed, it bounds what
+	// the peer can send ahead of what is read, PauseReceive included.
+	uint32_t TcpReceiveBufferSize = 0;
+	// Linux: the most a TCP connection's kernel buffer holds not sent yet (TCP_NOTSENT_LOWAT), 0 for the system's bound
+	// (megabytes). The rest waits in the send queue, where SendBulk sees it: what is sent after does not wait behind it.
+	// What is in flight is not bounded. Windows sizes this backlog to the path itself.
+	uint32_t TcpUnsentLimit = 64 << 10;
 	uint32_t SendQueueSoftLimit = 256 << 10;
 	uint32_t SendQueueHardLimit = 8 << 20;
 	// A connection closed with flush gets this long to send its queue and see the peer close, then is reset.

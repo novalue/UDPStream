@@ -58,6 +58,7 @@ int32_t application::Paragraph(int32_t x, int32_t y, int32_t w, std::string_view
 int32_t application::ControlPanels(int32_t x, int32_t y, int32_t w, int32_t columns) {
 	std::vector<panel_kind> kinds = { panel_kind::SESSION };
 	if (HasJoin()) kinds.push_back(panel_kind::TRAFFIC);
+	if (HasFiles()) kinds.push_back(panel_kind::FILES);
 	if (HasImpairment()) {
 		kinds.push_back(panel_kind::TO_SERVER);
 		kinds.push_back(panel_kind::TO_CLIENT);
@@ -80,6 +81,7 @@ int32_t application::DrawPanel(panel_kind kind, int32_t x, int32_t y, int32_t w)
 		case panel_kind::TRAFFIC: return TrafficPanel(x, y, w);
 		case panel_kind::TO_SERVER: return ImpairmentPanel(app::proxy_direction::TO_SERVER, x, y, w);
 		case panel_kind::TO_CLIENT: return ImpairmentPanel(app::proxy_direction::TO_CLIENT, x, y, w);
+		case panel_kind::FILES: return FilesPanel(x, y, w);
 	}
 	return y;
 }
@@ -272,6 +274,119 @@ int32_t application::TrafficPanel(int32_t x, int32_t y, int32_t w) {
 		m_Ui.Tooltip("Once a second: the echo delays, message and packet losses and clock drift\nthe client sees, "
 			"shown by the server for each client.");
 	}
+	return m_Ui.EndPanel(content);
+}
+
+int32_t application::FilesPanel(int32_t x, int32_t y, int32_t w) {
+	static constexpr size_t MaxFileRows = 8;
+	const theme& colors = m_Ui.Colors();
+	const bool isRunning = IsRunning();
+	const bool isServer = m_Mode == app_mode::SERVER;
+	session_form& form = Form();
+	column content = m_Ui.BeginPanel(x, y, w, "files", "Files");
+
+	auto folderField = [&](std::string_view label, std::string_view name, std::string& text, bool isUpload, std::string_view tooltip) {
+		const std::string hint = app::PathText(FolderOf(m_Mode, isUpload, true));
+		const rect row = FieldRow(content, label);
+		m_Ui.TextField(row, name, text, hint.empty() ? std::string_view("none") : std::string_view(hint), false, !isRunning);
+		if (m_Ui.IsHovered(row)) m_Ui.Tooltip(tooltip);
+	};
+	folderField("Send from", "upload_dir", form.UploadDir, true,
+		isServer ? "The clients download the files of this folder, and the server pushes them.\nCreated when missing; empty, the default."
+				 : "The files this client uploads to the server.\nCreated when missing; empty, the default.");
+	folderField("Receive into", "download_dir", form.DownloadDir, false,
+		isServer ? "What the clients upload lands here. The same folder as above\nmakes what is uploaded downloadable."
+				 : "What this client downloads, and what the server pushes, lands here.\nA file cut off resumes where it stopped once joined again.");
+	if (!isRunning) {
+		content.Y = Paragraph(content.X, content.Y, content.W,
+						isServer ? "Start the server to push files and take uploads." : "Connect to upload, download, and be pushed files.",
+						colors.TextDim, m_Fonts.Small) + content.Gap;
+		return m_Ui.EndPanel(content);
+	}
+
+	const int32_t rowHeight = m_Ui.Px(26);
+	auto heading = [&](std::string_view text, std::string_view button, bool isEnabled) {
+		rect row = content.Row(rowHeight);
+		const bool isClicked = !button.empty() && m_Ui.Button(row.TakeRight(m_Ui.Px(84)), button, button_style::NORMAL, isEnabled);
+		m_Ui.Label(row, text, colors.TextDim, align::LEFT, &m_Fonts.Small);
+		return isClicked;
+	};
+	auto note = [&](std::string_view text) {
+		content.Y = Paragraph(content.X, content.Y, content.W, text, colors.TextDim, m_Fonts.Small) + content.Gap;
+	};
+	// The files, each with a button: the one clicked, or none.
+	auto fileList = [&](std::string_view name, const std::vector<app::file_entry>& files, std::string_view action, bool isEnabled) {
+		const app::file_entry* clicked = nullptr;
+		const rect area = content.Row(static_cast<int32_t>(std::min(files.size(), MaxFileRows)) * rowHeight);
+		const int32_t top = m_Ui.BeginScroll(area, name);
+		m_Ui.PushId(name);
+		const int32_t scrollBar = files.size() > MaxFileRows ? m_Ui.Px(12) : 0;
+		for (size_t index = 0; index < files.size(); ++index) {
+			rect row{ area.X, top + static_cast<int32_t>(index) * rowHeight, area.W - scrollBar, rowHeight };
+			if (row.Bottom() <= area.Y || row.Y >= area.Bottom()) continue;
+			const app::file_entry& file = files[index];
+			m_Ui.PushId(file.Name);
+			if (m_Ui.Button(row.TakeRight(m_Ui.Px(84)).Shrink(0, m_Ui.Px(2)), action, button_style::FLAT, isEnabled)) clicked = &file;
+			m_Canvas.Text(m_Fonts.Small, row.TakeRight(m_Ui.Px(68), m_Ui.Px(6)), FormatBytes(static_cast<double>(file.Size)), colors.TextDim,
+				align::RIGHT);
+			m_Canvas.Text(m_Fonts.Text, row, file.Name, colors.Text);
+			m_Ui.PopId();
+		}
+		m_Ui.PopId();
+		m_Ui.EndScroll(static_cast<int32_t>(files.size()) * rowHeight);
+		return clicked;
+	};
+	auto report = [&](uint32_t id, std::string_view what, std::string_view name, const std::string& error) {
+		if (id == 0) Note<"cannot %^ %^: %^">(nv::LogLevel::Warning, what, name, error);
+		m_LastFetchUs = 0;
+	};
+
+	if (m_Folders.Upload.empty()) {
+		note("No folder to send from.");
+	}
+	else if (isServer) {
+		const auto target = std::find_if(m_Peers.begin(), m_Peers.end(), [&](const app::peer_info& peer) { return peer.ClientId == m_SelectedPeer; });
+		const nv::string to = target == m_Peers.end() ? nv::string("every client")
+			: target->Name.empty() ? nv::string::Format<"client #%^">(target->ClientId) : nv::string(target->Name);
+		heading(nv::string::Format<"%^ to push, to %^">(m_LocalFiles.size(), to), {}, false);
+		if (m_Ui.IsHovered({ content.X, content.Y - rowHeight - content.Gap, content.W, rowHeight })) {
+			m_Ui.Tooltip("To the client chosen in the clients table, or to every client when none is.");
+		}
+		if (m_LocalFiles.empty()) note("The folder has no file.");
+		else if (const app::file_entry* file = fileList("local_files", m_LocalFiles, "Push", !m_Peers.empty())) {
+			std::string error;
+			for (const app::peer_info& peer : m_Peers) {
+				if (target != m_Peers.end() && peer.ClientId != target->ClientId) continue;
+				report(Host()->Push(peer.ClientId, file->Name, error), "push", file->Name, error);
+			}
+		}
+	}
+	else {
+		heading(nv::string::Format<"%^ to upload">(m_LocalFiles.size()), {}, false);
+		if (m_LocalFiles.empty()) note("The folder has no file.");
+		else if (const app::file_entry* file = fileList("local_files", m_LocalFiles, "Upload", true)) {
+			std::string error;
+			report(Join()->Upload(file->Name, error), "upload", file->Name, error);
+		}
+	}
+
+	if (!isServer) {
+		const bool isConnected = m_Status.State == app::join_state::CONNECTED;
+		const nv::string text = m_RemoteFiles.IsKnown && m_RemoteFiles.Error == app::transfer_error::NONE
+			? nv::string::Format<"%^ on the server">(m_RemoteFiles.Files.size()) : nv::string("On the server");
+		if (heading(text, "Refresh", isConnected)) {
+			if (app::joiner* join = Join()) join->RequestFileList();
+			m_LastFetchUs = 0;
+		}
+		if (!m_RemoteFiles.IsKnown) note(isConnected ? "Asked..." : "Known once connected.");
+		else if (m_RemoteFiles.Error != app::transfer_error::NONE) note(nv::string::Format<"Not told: %^.">(app::NameOf(m_RemoteFiles.Error)));
+		else if (m_RemoteFiles.Files.empty()) note("The server has no file to download.");
+		else if (const app::file_entry* file = fileList("remote_files", m_RemoteFiles.Files, "Download", !m_Folders.Download.empty())) {
+			std::string error;
+			report(Join()->Download(file->Name, error), "download", file->Name, error);
+		}
+	}
+	InfoRow(content, "Received in", m_Folders.Download.empty() ? std::string("(none)") : app::PathText(m_Folders.Download), colors.Text);
 	return m_Ui.EndPanel(content);
 }
 

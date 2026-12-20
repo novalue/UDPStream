@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -14,6 +15,7 @@
 #include "app_local.h"
 #include "app_proxy.h"
 #include "app_store.h"
+#include "app_transfer.h"
 #include "gui_charts.h"
 #include "gui_ui.h"
 #include "gui_window.h"
@@ -50,6 +52,9 @@ struct session_form {
 	bool IsTcp = true;
 	// Server and client: the impairment proxy in front, chosen before starting.
 	bool IsImpaired = false;
+	// Server and client: the folders of the files sent and received, in UTF-8; empty, the defaults.
+	std::string UploadDir;
+	std::string DownloadDir;
 };
 
 // The proxy's counters made rates, sampled here every SampleIntervalUs.
@@ -89,7 +94,7 @@ public:
 	int Run(window& host, std::string& error);
 
 private:
-	enum class panel_kind : uint8_t { SESSION, TRAFFIC, TO_SERVER, TO_CLIENT };
+	enum class panel_kind : uint8_t { SESSION, TRAFFIC, TO_SERVER, TO_CLIENT, FILES };
 
 	// Sessions.
 	session_form& Form() noexcept { return m_Forms[m_Mode == app_mode::START ? 0 : static_cast<size_t>(m_Mode) - 1]; }
@@ -108,6 +113,10 @@ private:
 	bool HasImpairment() const noexcept;
 	// The proxy relays TCP only: duplicates do not apply.
 	bool IsTcpOnly() const noexcept;
+	// Server and client send and receive files.
+	bool HasFiles() const noexcept { return m_Mode == app_mode::SERVER || m_Mode == app_mode::CLIENT; }
+	// The form's folder, or the default one (always, isDefault); empty when there is none.
+	std::filesystem::path FolderOf(app_mode mode, bool isUpload, bool isDefault = false) const;
 	// What the statistics show: the server's view of its clients, or a client's own.
 	bool IsServerView() const noexcept { return m_Mode == app_mode::SERVER || (m_Mode == app_mode::LOCAL && m_View == 1); }
 	bool IsClientView() const noexcept { return HasJoin() && !IsServerView(); }
@@ -124,6 +133,7 @@ private:
 	void LoadJoinImpairment();
 	void SetMode(app_mode mode);
 	void Fetch();
+	void FetchFiles(uint64_t nowUs);
 	void SampleProxy(uint64_t nowUs);
 	void BuildColumns();
 	void ClearData();
@@ -158,6 +168,7 @@ private:
 	int32_t SessionPanel(int32_t x, int32_t y, int32_t w);
 	int32_t TrafficPanel(int32_t x, int32_t y, int32_t w);
 	int32_t ImpairmentPanel(app::proxy_direction direction, int32_t x, int32_t y, int32_t w);
+	int32_t FilesPanel(int32_t x, int32_t y, int32_t w);
 	int32_t Statistics(int32_t x, int32_t y, int32_t w, bool hasGraphs, bool hasTables);
 	int32_t ViewBar(int32_t x, int32_t y, int32_t w);
 	int32_t Tiles(int32_t x, int32_t y, int32_t w);
@@ -169,6 +180,7 @@ private:
 	int32_t ReportsTable(int32_t x, int32_t y, int32_t w);
 	int32_t TrafficTable(int32_t x, int32_t y, int32_t w);
 	int32_t ProxyTable(int32_t x, int32_t y, int32_t w);
+	int32_t TransfersTable(int32_t x, int32_t y, int32_t w);
 	void LogView(const rect& area);
 
 	// Rows of a panel.
@@ -229,6 +241,12 @@ private:
 	bool m_HasProxyCounters = false;
 	uint32_t m_ProxyClients = 0;
 	sample_columns m_Columns;
+	// Files: the transfers, the files this side can send, read every LocalFilesIntervalUs, and the server's.
+	std::vector<app::transfer_status> m_Transfers;
+	app::transfer_folders m_Folders;
+	std::vector<app::file_entry> m_LocalFiles;
+	uint64_t m_LocalFilesUs = 0;
+	app::remote_files m_RemoteFiles;
 
 	struct log_line {
 		uint64_t TimeUs = 0;

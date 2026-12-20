@@ -42,9 +42,25 @@ bool joiner::Start(const join_config& config, std::string& error) {
 		error = "the name and password are too long";
 		return false;
 	}
+	for (const std::filesystem::path* folder : { &config.UploadDir, &config.DownloadDir }) {
+		std::error_code folderError;
+		if (!folder->empty() && !std::filesystem::is_directory(*folder, folderError) && !std::filesystem::create_directories(*folder, folderError)) {
+			error = nv::string::Format<"cannot create the folder %^ (%^)">(PathText(*folder), folderError.message()).View();
+			return false;
+		}
+	}
+	m_LogPrefix = config.Name.empty() ? nv::string() : nv::string::Format<"%^: ">(config.Name);
+	auto transfers = std::make_shared<transfer_link>(transfer_role::CLIENT, transfer_folders{ config.UploadDir, config.DownloadDir, 0 }, m_Log,
+		std::string(m_LogPrefix.View()));
+	for (const std::string& name : config.Uploads) {
+		if (transfers->Send(name, error) == 0) return false;
+	}
+	for (const std::string& name : config.Downloads) {
+		if (transfers->Receive(name, error) == 0) return false;
+	}
+	if (config.IsListing) transfers->RequestList();
 
 	m_Config = config;
-	m_LogPrefix = config.Name.empty() ? nv::string() : nv::string::Format<"%^: ">(config.Name);
 	m_Tracker.Reset();
 	m_Sampler.Reset();
 	m_Traffic = config.Traffic;
@@ -63,6 +79,7 @@ bool joiner::Start(const join_config& config, std::string& error) {
 		m_TrafficVersionSeen = m_TrafficVersion;
 		m_History.Clear();
 		m_Histograms = {};
+		m_Transfers = std::move(transfers);
 	}
 	m_IsStopping = false;
 	m_Thread = std::thread([this] { Run(); });
@@ -102,6 +119,62 @@ void joiner::Histograms(join_histograms& output) const {
 void joiner::SetState(join_state state) {
 	std::scoped_lock lock(m_Lock);
 	m_Status.State = state;
+}
+
+std::shared_ptr<transfer_link> joiner::Link() const {
+	std::scoped_lock lock(m_Lock);
+	return m_Transfers;
+}
+
+uint32_t joiner::Upload(std::string_view name, std::string& error) {
+	const std::shared_ptr<transfer_link> link = Link();
+	if (link == nullptr) {
+		error = "not started";
+		return 0;
+	}
+	return link->Send(name, error);
+}
+
+uint32_t joiner::Download(std::string_view name, std::string& error) {
+	const std::shared_ptr<transfer_link> link = Link();
+	if (link == nullptr) {
+		error = "not started";
+		return 0;
+	}
+	return link->Receive(name, error);
+}
+
+bool joiner::CancelTransfer(uint32_t id) {
+	const std::shared_ptr<transfer_link> link = Link();
+	return link != nullptr && link->Cancel(id);
+}
+
+void joiner::ClearFinishedTransfers() {
+	if (const std::shared_ptr<transfer_link> link = Link()) link->ClearFinished();
+}
+
+void joiner::Transfers(std::vector<transfer_status>& output) const {
+	output.clear();
+	if (const std::shared_ptr<transfer_link> link = Link()) link->Transfers(output);
+}
+
+bool joiner::IsTransferring() const {
+	const std::shared_ptr<transfer_link> link = Link();
+	return link != nullptr && link->IsBusy();
+}
+
+void joiner::RequestFileList() {
+	if (const std::shared_ptr<transfer_link> link = Link()) link->RequestList();
+}
+
+remote_files joiner::RemoteFiles() const {
+	const std::shared_ptr<transfer_link> link = Link();
+	return link != nullptr ? link->RemoteFiles() : remote_files{};
+}
+
+transfer_folders joiner::Folders() const {
+	const std::shared_ptr<transfer_link> link = Link();
+	return link != nullptr ? link->Folders() : transfer_folders{};
 }
 
 void joiner::Run() {
@@ -151,8 +224,10 @@ void joiner::Run() {
 	m_Log.Info<"%^joining %^%^ over %^%^">(m_LogPrefix, server, via, m_Config.Transport == net::transport_type::UDP ? "UDP" : "TCP",
 		isFirstContact ? ", trusting the identity it shows" : "");
 
+	const std::shared_ptr<transfer_link> transfers = Link();
 	while (!m_IsStopping) {
-		const bool isSending = m_Traffic.IsEnabled && m_Client->State() == net::client_state::CONNECTED;
+		const bool isConnected = m_Client->State() == net::client_state::CONNECTED;
+		const bool isSending = isConnected && (m_Traffic.IsEnabled || transfers->IsBusy());
 		m_Client->Poll(UINT32_MAX, isSending ? 1 : 10);
 		const uint64_t nowUs = net::NowUs();
 		{
@@ -165,11 +240,14 @@ void joiner::Run() {
 			}
 		}
 		Generate(nowUs);
+		transfers->Pump(nowUs, m_RttUs);
+		if (m_Client->State() == net::client_state::CONNECTED) m_Client->Flush();
 		m_Tracker.Sweep(nowUs);
 		if (nowUs - m_LastSampleUs >= SampleIntervalUs) TakeSample(nowUs);
 	}
 
 	const bool wasJoined = m_Client->State() != net::client_state::DISCONNECTED;
+	transfers->Close(net::NowUs());
 	m_Client.reset();
 	if (wasJoined) m_Log.Info<"%^left %^">(m_LogPrefix, server);
 	std::scoped_lock lock(m_Lock);
@@ -201,7 +279,9 @@ void joiner::TakeSample(uint64_t nowUs) {
 	const net::client_stats stats = m_Client->Stats();
 	sample value;
 	value.TimeUs = nowUs - m_StartUs;
-	if (m_Client->State() == net::client_state::CONNECTED) {
+	const bool isConnected = m_Client->State() == net::client_state::CONNECTED;
+	m_RttUs = isConnected && stats.HasRtt ? stats.RttUs : 0;
+	if (isConnected) {
 		m_Sampler.Take(value, stats.Link, stats.RttUs, nowUs);
 		m_HasOffset = stats.Link.PeerClock.HasOffset;
 		m_OffsetUs = stats.Link.PeerClock.OffsetUs;
@@ -267,13 +347,26 @@ void joiner::OnConnected(net::client& owner, uint32_t clientId) {
 	}
 	m_Log.Info<"%^%^ %^ as client %^, server identity %^">(m_LogPrefix, m_HasJoined ? "joined again" : "joined", server, clientId, Fingerprint(identity));
 	m_HasJoined = true;
+	net::client* client = &owner;
+	Link()->Open([client](std::span<const uint8_t> data, transfer_link::send_kind kind) {
+		switch (kind) {
+			case transfer_link::send_kind::DATA: return client->SendBulk(data, false);
+			case transfer_link::send_kind::ACK: return client->Send(net::data_type::RAW, data, false);
+			default: return client->Send(net::data_type::COMMAND, data, false);
+		}
+	}, m_Config.Transport == net::transport_type::TCP);
 }
 
 void joiner::OnMessage(net::client&, net::message& received) {
+	if (IsTransferMessage(received.Data())) {
+		Link()->OnMessage(received.Data(), net::NowUs());
+		return;
+	}
 	m_Tracker.Echo(received.Data(), net::NowUs(), m_HasOffset, m_OffsetUs);
 }
 
 void joiner::OnDisconnected(net::client& owner, net::close_reason reason, bool isReconnecting) {
+	Link()->Close(net::NowUs());
 	const std::string& server = m_ServerName;
 	if (isReconnecting) {
 		SetState(join_state::RECONNECTING);

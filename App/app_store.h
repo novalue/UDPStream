@@ -19,6 +19,9 @@ namespace app {
 
 // Created when missing. Empty when no directory can be found or made.
 std::filesystem::path ConfigDirectory();
+// Where files sent and received go by default: nvnet in the user's home, with upload and download in it. Not created;
+// empty when there is no home.
+std::filesystem::path FilesDirectory();
 
 std::string ToHex(std::span<const uint8_t> bytes);
 // False unless text is exactly bytes.size() * 2 hex digits.

@@ -2,12 +2,12 @@
 
 // net::session_link: the per-packet engine of one session, the same on the server and the client once the handshake is
 // done. It packs the messages sent together into shared packets, cuts larger ones into fragments and reassembles them,
-// resends COMMANDs until acknowledged and delivers them in order, drops duplicates and replays, rolls the Signature,
-// measures the round-trip time and sends the heartbeats. It seals every packet it sends and opens every packet it
-// receives, dropping those altered, forged or already received. It never touches a socket: datagrams go out through
-// link_host::SendDatagram and complete messages come out through link_host::DeliverMessage. It is used by one thread at a
-// time (the network thread owning the session), and time is passed in, as microseconds of NowUs(), so tests can drive it
-// with a simulated clock.
+// resends COMMANDs until acknowledged and delivers them in order (per lane: bulk or not), drops duplicates and replays,
+// rolls the Signature, measures the round-trip time and sends the heartbeats. It seals every packet it sends and opens
+// every packet it receives, dropping those altered, forged or already received. It never touches a socket: datagrams go
+// out through link_host::SendDatagram and complete messages come out through link_host::DeliverMessage. It is used by one
+// thread at a time (the network thread owning the session), and time is passed in, as microseconds of NowUs(), so tests
+// can drive it with a simulated clock.
 //
 // Packing: a frame sent is added to the packet being filled, which leaves when the next frame does not fit, or when a
 // call flushes it: Send and SendReliable unless asked not to, Flush, FlushAck, Tick, and the calls sending handshake
@@ -55,7 +55,14 @@ namespace net {
 uint64_t NowUs() noexcept;
 
 // COMMANDs sent and not yet acknowledged, per session: SendReliable refuses more.
-inline constexpr uint32_t ReliableWindow = 256;
+inline constexpr uint32_t ReliableWindow = 1024;
+// A COMMAND further than this from the previous of its lane is delivered after the one this far, already delivered then.
+static_assert(ReliableWindow <= MaxOrderGap);
+// Bulk COMMANDs are refused past this many in flight: the rest of the window stays for the others.
+inline constexpr uint32_t BulkReliableWindow = ReliableWindow * 3 / 4;
+// Over TCP, client::SendBulk and server::SendBulk refuse while the connection holds this many bytes the system has not
+// taken: what waits behind them stays with the application, not ahead of the other messages.
+inline constexpr uint64_t BulkStreamQueueLimit = 64 << 10;
 // A COMMAND is at most 64 fragments: received fragments fit a 64-bit mask.
 inline constexpr uint32_t MaxReliableFragments = 64;
 inline constexpr uint32_t MaxReliableMessageLimit = MaxReliableFragments * MaxFragmentPayload;
@@ -326,10 +333,13 @@ public:
 	// MaxMessageSize, or (paced) one that does not fit the queue. isFlushed false leaves the last packet to fill for the
 	// next messages: see Flush.
 	bool Send(data_type type, std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true);
-	// A COMMAND, delivered in order. Over UDP it is kept and resent until acknowledged: false when ReliableWindow COMMANDs
-	// are in flight or the pool has no room to keep it. Over TCP it is sent once and not kept. False above
-	// MaxReliableMessageSize. isFlushed as for Send.
-	bool SendReliable(std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true);
+	// A COMMAND, delivered in order with the other COMMANDs of its lane (bulk or not). Over UDP it is kept and resent until
+	// acknowledged: false when ReliableWindow COMMANDs are in flight or the pool has no room to keep it. Over TCP it is sent
+	// once and not kept. False above MaxReliableMessageSize. isFlushed as for Send.
+	// Bulk (paced only): it waits behind every other message, using what the path has left, and is refused past
+	// BulkReliableWindow in flight; its ReliableTimeoutMs counts from its first transmission. A COMMAND sent after it may
+	// be delivered before it: one lost does not hold the other lane back. Over TCP the connection keeps a single order.
+	bool SendReliable(std::span<const uint8_t> data, uint64_t nowUs, bool isFlushed = true, bool isBulk = false);
 	// Sends the packet being filled, if any: what Send and SendReliable left with isFlushed false, and the frames the link
 	// added itself (heartbeats, PROBE_ACK).
 	void Flush(uint64_t nowUs);
@@ -378,6 +388,8 @@ public:
 	const session_config& Config() const noexcept { return m_Config; }
 	uint64_t LastReceiveUs() const noexcept { return m_LastReceiveUs; }
 	uint64_t RttUs() const noexcept { return m_SmoothedRttUs; }
+	// RttUs is measured: before, it is the configured InitialRttMs.
+	bool HasRttSample() const noexcept { return m_HasRttSample; }
 	uint64_t RttVariationUs() const noexcept { return m_RttVariationUs; }
 	uint32_t ReliableInFlight() const noexcept { return m_NextReliableSequence - m_OldestUnacked; }
 	close_reason PeerCloseReason() const noexcept { return m_PeerCloseReason; }
@@ -409,7 +421,8 @@ private:
 
 	struct reliable_outgoing {
 		message Data;
-		// When SendReliable took it: ReliableTimeoutMs counts from there.
+		// When SendReliable took it, or for a bulk COMMAND its first transmission (UINT64_MAX until then):
+		// ReliableTimeoutMs counts from there.
 		uint64_t FirstSentUs = 0;
 		uint64_t LastSentUs = 0;
 		// Of the last transmission's last fragment: orders the transmissions of all COMMANDs. UINT64_MAX while the first
@@ -418,12 +431,13 @@ private:
 		uint64_t NextResendUs = 0;
 		uint64_t ResendDelayUs = 0;
 		uint16_t Transmissions = 0;  // 0 while the slot is free; counted when sent
+		uint16_t OrderGap = 1;
 		// Waits in a queue, for its first transmission or a resend: no timer runs.
 		bool IsQueued = false;
 	};
 
 	// Queues of the pacer, in priority order.
-	enum queue_index : uint32_t { AUDIO_QUEUE, RESEND_QUEUE, COMMAND_QUEUE, VIDEO_QUEUE, RAW_QUEUE, QUEUE_COUNT };
+	enum queue_index : uint32_t { AUDIO_QUEUE, RESEND_QUEUE, COMMAND_QUEUE, VIDEO_QUEUE, RAW_QUEUE, BULK_QUEUE, QUEUE_COUNT };
 
 	// A message waiting for the pacer, from fragment NextFragment on.
 	struct queued_message {
@@ -440,7 +454,11 @@ private:
 
 	struct reliable_incoming {
 		fragment_assembly Assembly;
+		// The COMMAND it is delivered after.
+		uint32_t After = 0;
 		bool IsComplete = false;
+		// Its data went to the host; the slot stays until m_Ack passes it.
+		bool IsDelivered = false;
 	};
 
 	static int ChannelOf(data_type type) noexcept;
@@ -452,13 +470,13 @@ private:
 	uint64_t AppendControl(std::span<const uint8_t> payload, uint64_t nowUs);
 	// Seals the packet being filled, even empty, with the next packet number, returned, and sends it.
 	uint64_t SendPending(uint64_t nowUs, packet_flags flags = packet_flags::NONE, datagram_route route = datagram_route::PEER);
-	// Returns the number of the packet the last fragment travels in.
-	uint64_t SendFragments(data_type type, uint32_t sequence, std::span<const uint8_t> data, uint64_t nowUs);
+	// Returns the number of the packet the last fragment travels in. orderGap: see frame::OrderGap, for a COMMAND.
+	uint64_t SendFragments(data_type type, uint32_t sequence, uint16_t orderGap, std::span<const uint8_t> data, uint64_t nowUs);
 	// Appends the fragments from `next` on of a message of fragmentCount fragments, `data` starting at fragment `first`.
 	// Paced, it stops before starting a packet the pacer does not allow. Returns the next fragment not appended;
 	// packetNumber: the packet of the last one appended.
-	uint32_t AppendFragments(data_type type, uint32_t sequence, uint32_t fragmentCount, std::span<const uint8_t> data, uint32_t first,
-		uint32_t next, bool isPaced, uint64_t nowUs, uint64_t& packetNumber);
+	uint32_t AppendFragments(data_type type, uint32_t sequence, uint16_t orderGap, uint32_t fragmentCount, std::span<const uint8_t> data,
+		uint32_t first, uint32_t next, bool isPaced, uint64_t nowUs, uint64_t& packetNumber);
 	void SendHeartbeat(uint64_t nowUs);
 	void AppendFeedback(uint64_t nowUs);
 	void OnPacketReport(uint64_t packetNumber, bool isReceived, uint64_t arrivalUs);
@@ -502,6 +520,10 @@ private:
 	uint64_t ReassemblyTimeoutUs() const noexcept;
 
 	void ProcessAcks(uint32_t ack, uint32_t ackBits, uint64_t nowUs);
+	// A RECEIVED: bit i of bitmap, FirstSequence + i was received.
+	void ProcessReceived(uint32_t firstSequence, std::span<const uint8_t> bitmap, uint64_t nowUs);
+	// After acknowledging: moves m_OldestUnacked, and resends the lost when m_AckedPacketNumber moved from ackedPacketNumber.
+	void FinishAcks(uint64_t ackedPacketNumber, uint64_t nowUs);
 	void Acknowledge(uint32_t sequence, uint64_t nowUs);
 	void ResendLost(uint64_t nowUs);
 	void Resend(uint32_t sequence, reliable_outgoing& slot, uint64_t nowUs);
@@ -516,8 +538,15 @@ private:
 	message TakeFrame(const frame& value, message& datagram, bool isLast);
 	void Stamp(message& received, const packet_header& header, const frame& value) const noexcept;
 	void Deliver(message& received);
-	void DeliverReliableInOrder();
+	// The new COMMAND at sequence, and those held waiting for it.
+	void DeliverReliable(uint32_t sequence);
+	// Delivers a COMMAND whose predecessor was, and moves m_Ack past the ones delivered.
+	void DeliverSlot(uint32_t sequence);
+	bool IsDeliveredReliable(uint32_t sequence) noexcept;
+	uint16_t NextOrderGap(uint32_t sequence, bool isBulk) noexcept;
 	void UpdateAckBits() noexcept;
+	// The COMMANDs received past the reach of AckBits, in a RECEIVED.
+	void AppendReceived(uint64_t nowUs);
 	static void MarkSeen(unreliable_channel& channel, uint32_t sequence) noexcept;
 	static bool WasSeen(const unreliable_channel& channel, uint32_t sequence, bool isWhole) noexcept;
 	static receive_status StatusOf(fragment_assembly::result result) noexcept;
@@ -576,13 +605,19 @@ private:
 	// LastPacketNumber of the latest transmission acknowledged (first transmissions only: a resent COMMAND does not tell
 	// which one was). Those sent before it and still unacknowledged after LossDelayUs are lost (RFC 8985).
 	uint64_t m_AckedPacketNumber = 0;
+	// The last COMMAND sent of each lane: not bulk, bulk.
+	std::array<uint32_t, 2> m_LastOfLane{};
 
 	detail::sequence_ring<reliable_incoming> m_Incoming;
-	// Cumulative: every COMMAND up to m_Ack was delivered. Bit i of m_AckBits: m_Ack + 2 + i is held, waiting for the gap.
+	// Cumulative: every COMMAND up to m_Ack was received, and so delivered. Bit i of m_AckBits: m_Ack + 2 + i was received.
 	uint32_t m_Ack = 0;
 	uint32_t m_AckBits = 0;
+	// Received COMMANDs waiting for the one they are delivered after.
+	uint32_t m_HeldCount = 0;
 	// A COMMAND arrived and no packet carried the acknowledgement yet: FlushAck or Tick sends a packet.
 	bool m_IsAckPending = false;
+	// One arrived past the reach of AckBits: FlushAck appends a RECEIVED.
+	bool m_IsReceivedPending = false;
 
 	close_reason m_PeerCloseReason = close_reason::NONE;
 	uint64_t m_ProbeNonce = 0;

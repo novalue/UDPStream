@@ -402,7 +402,7 @@ static void TestTcpBasic() {
 	// Queued before the connection is made, every payload size from 0 to the largest.
 	std::vector<std::vector<uint8_t>> sent;
 	for (uint32_t index = 0; index < 1000; ++index) {
-		sent.push_back(MakePacket(data_type::COMMAND, index + 1, (index * 37) % (MaxFramesSize - SequencedFrameHeaderSize + 1), index));
+		sent.push_back(MakePacket(data_type::COMMAND, index + 1, (index * 37) % (MaxFramesSize - FrameSize(data_type::COMMAND, false, 0) + 1), index));
 		CHECK(client.Send(sent.back()));
 	}
 	CHECK(pair.WaitConnected());
@@ -579,7 +579,7 @@ static void TestStaleDrop() {
 	CHECK(stats.PacketsDropped > 0);
 	// The soft limit, the packet that passed it, a write handed to the system (up to 64 packets), and the COMMANDs, which
 	// are never dropped.
-	CHECK(stats.QueuedBytes <= config.SendQueueSoftLimit + 65 * MaxDatagramSize + commands * (HeaderSize + SequencedFrameHeaderSize + 64));
+	CHECK(stats.QueuedBytes <= config.SendQueueSoftLimit + 65 * MaxDatagramSize + commands * (HeaderSize + FrameSize(data_type::COMMAND, false, 64)));
 	CHECK(server.IsOpen());
 
 	// Now read everything.

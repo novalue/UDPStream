@@ -107,6 +107,8 @@ struct client_stats {
 	// Of the current session; zero while not connected.
 	link_stats Link;
 	uint64_t RttUs = 0;
+	// RttUs is measured: before, it is the configured InitialRttMs.
+	bool HasRtt = false;
 	// AUDIO, VIDEO and RAW messages dropped because the application fell behind.
 	uint64_t MessagesDropped = 0;
 	// Sessions made again after a loss.
@@ -139,11 +141,15 @@ public:
 	// Tells the server the client leaves, and ends any handshake or reconnection: OnDisconnected(LEAVING, false) follows.
 	// Nothing when DISCONNECTED.
 	void Disconnect();
-	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order. False when not connected, for another type, or
-	// as session_link::Send and SendReliable refuse it.
+	// AUDIO, VIDEO or RAW sent unreliably; COMMAND reliable and in order with the other COMMANDs sent here. False when not
+	// connected, for another type, or as session_link::Send and SendReliable refuse it.
 	// Not flushed (isFlushed false), the message waits to share a datagram with the next ones, until Flush, a datagram
 	// full, or the next tick. From a handler call it always waits, and is sent when Poll returns.
 	bool Send(data_type type, std::span<const uint8_t> data, bool isFlushed = true);
+	// A COMMAND of low priority, for bulk data such as a file: see session_link::SendReliable. In order with the other bulk
+	// ones; over UDP a COMMAND sent by Send after it may arrive first. Over TCP, false while the connection holds
+	// BulkStreamQueueLimit bytes.
+	bool SendBulk(std::span<const uint8_t> data, bool isFlushed = true);
 	// Sends the messages waiting. False when not connected.
 	bool Flush();
 

@@ -39,6 +39,13 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 		error = nv::string::Format<"cannot resolve %^ (error %^)">(config.BindHost, resolveError);
 		return false;
 	}
+	for (const std::filesystem::path* folder : { &config.UploadDir, &config.DownloadDir }) {
+		std::error_code folderError;
+		if (!folder->empty() && !std::filesystem::is_directory(*folder, folderError) && !std::filesystem::create_directories(*folder, folderError)) {
+			error = nv::string::Format<"cannot create the folder %^ (%^)">(PathText(*folder), folderError.message()).View();
+			return false;
+		}
+	}
 
 	net::server_config serverConfig;
 	if (config.IsUdp) serverConfig.UdpAddress = address;
@@ -47,6 +54,7 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	serverConfig.MaxSessions = config.MaxClients;
 	serverConfig.LogSink = &m_LogSink;
 	m_Config = config;
+	m_Folders = { config.UploadDir, config.DownloadDir, config.MaxFileSize };
 	m_Server = std::make_unique<net::server>(*this, identity, serverConfig);
 	if (!m_Server->Start()) {
 		error = nv::string::Format<"cannot open the server's sockets on %^ (error %^)">(address.ToString(), m_Server->LastError());
@@ -58,6 +66,7 @@ bool host::Start(const host_config& config, const net::crypto::identity_key& ide
 	{
 		std::scoped_lock lock(m_Lock);
 		m_Total.Clear();
+		m_FinishedTransfers.clear();
 	}
 	m_IsStopping = false;
 	m_Sampler = std::thread([this] { RunSampler(); });
@@ -143,6 +152,53 @@ bool host::Kick(uint32_t clientId) {
 	return m_Server && m_Server->Disconnect(clientId, net::close_reason::KICKED);
 }
 
+std::shared_ptr<transfer_link> host::FindTransfers(uint32_t clientId) const {
+	std::scoped_lock lock(m_Lock);
+	const peer* found = m_Peers.Find(clientId);
+	return found != nullptr && found->IsConnected ? found->Transfers : nullptr;
+}
+
+uint32_t host::Push(uint32_t clientId, std::string_view name, std::string& error) {
+	const std::shared_ptr<transfer_link> link = FindTransfers(clientId);
+	if (link == nullptr) {
+		error = "no such client";
+		return 0;
+	}
+	return link->Send(name, error);
+}
+
+bool host::CancelTransfer(uint32_t clientId, uint32_t id) {
+	const std::shared_ptr<transfer_link> link = FindTransfers(clientId);
+	return link != nullptr && link->Cancel(id);
+}
+
+void host::Transfers(std::vector<transfer_status>& output) const {
+	struct owner {
+		uint32_t ClientId;
+		std::string Name;
+		std::shared_ptr<transfer_link> Link;
+	};
+	std::vector<owner> owners;
+	std::vector<transfer_status> finished;
+	{
+		std::scoped_lock lock(m_Lock);
+		for (const auto& [clientId, value] : m_Peers) {
+			if (value.Transfers != nullptr) owners.push_back({ clientId, value.Info.Name, value.Transfers });
+		}
+		finished.assign(m_FinishedTransfers.begin(), m_FinishedTransfers.end());
+	}
+	output.clear();
+	for (const owner& entry : owners) {
+		const size_t first = output.size();
+		entry.Link->Transfers(output);
+		for (size_t at = first; at < output.size(); ++at) {
+			output[at].ClientId = entry.ClientId;
+			output[at].Peer = entry.Name;
+		}
+	}
+	output.insert(output.end(), std::make_move_iterator(finished.begin()), std::make_move_iterator(finished.end()));
+}
+
 void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth_request& request) {
 	const std::string_view credentials(reinterpret_cast<const char*>(request.Credentials.data()), request.Credentials.size());
 	const size_t separator = credentials.find('\n');
@@ -172,10 +228,11 @@ void host::OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth
 	owner.Accept(clientId);
 }
 
-void host::OnConnected(net::server&, uint32_t clientId) {
+void host::OnConnected(net::server& owner, uint32_t clientId) {
 	std::string name;
 	net::endpoint address;
 	net::transport_type transport = net::transport_type::UDP;
+	std::shared_ptr<transfer_link> link;
 	{
 		std::scoped_lock lock(m_Lock);
 		peer* found = m_Peers.Find(clientId);
@@ -185,12 +242,30 @@ void host::OnConnected(net::server&, uint32_t clientId) {
 		name = found->Info.Name;
 		address = found->Info.Address;
 		transport = found->Info.Transport;
+		link = std::make_shared<transfer_link>(transfer_role::SERVER, m_Folders, m_Log, name);
+		found->Transfers = link;
 	}
+	net::server* server = &owner;
+	link->Open([server, clientId](std::span<const uint8_t> data, transfer_link::send_kind kind) {
+		switch (kind) {
+			case transfer_link::send_kind::DATA: return server->SendBulk(clientId, data, false);
+			case transfer_link::send_kind::ACK: return server->Send(clientId, net::data_type::RAW, data, false);
+			default: return server->Send(clientId, net::data_type::COMMAND, data, false);
+		}
+	}, transport == net::transport_type::TCP);
 	m_Log.Info<"%^ joined from %^ over %^">(name, address.ToString(), transport == net::transport_type::UDP ? "UDP" : "TCP");
+	for (const std::string& file : m_Config.PushOnJoin) {
+		std::string error;
+		if (link->Send(file, error) == 0) m_Log.Warning<"cannot push %^ to %^: %^">(file, name, error);
+	}
 }
 
 void host::OnMessage(net::server& owner, uint32_t clientId, net::message& received) {
 	const uint64_t nowUs = net::NowUs();
+	if (IsTransferMessage(received.Data())) {
+		if (const std::shared_ptr<transfer_link> link = FindTransfers(clientId)) link->OnMessage(received.Data(), nowUs);
+		return;
+	}
 	sample report;
 	if (ReadReport(received.Data(), report)) {
 		report.TimeUs = nowUs - m_StartUs;
@@ -209,13 +284,27 @@ void host::OnMessage(net::server& owner, uint32_t clientId, net::message& receiv
 void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason reason) {
 	std::string name;
 	bool wasConnected = false;
+	std::shared_ptr<transfer_link> link;
 	{
 		std::scoped_lock lock(m_Lock);
 		peer* found = m_Peers.Find(clientId);
 		if (found == nullptr) return;
 		wasConnected = found->IsConnected;
 		if (wasConnected) name = std::move(found->Info.Name);
+		link = std::move(found->Transfers);
 		m_Peers.Remove(clientId);
+	}
+	if (link != nullptr) {
+		link->Close(net::NowUs());
+		std::vector<transfer_status> transfers;
+		link->Transfers(transfers);
+		std::scoped_lock lock(m_Lock);
+		for (transfer_status& status : transfers) {
+			status.ClientId = clientId;
+			status.Peer = name;
+			m_FinishedTransfers.push_front(std::move(status));
+		}
+		while (m_FinishedTransfers.size() > MaxFinishedTransfers) m_FinishedTransfers.pop_back();
 	}
 	if (wasConnected) m_Log.Info<"%^ left: %^">(name, net::NameOf(reason));
 }
@@ -223,6 +312,7 @@ void host::OnDisconnected(net::server&, uint32_t clientId, net::close_reason rea
 void host::RunSampler() {
 	std::vector<uint32_t> clientIds;
 	std::vector<net::session_stats> stats;
+	std::vector<std::pair<uint32_t, std::shared_ptr<transfer_link>>> links;
 	uint64_t nextUs = net::NowUs() + SampleIntervalUs;
 	for (;;) {
 		{
@@ -236,12 +326,21 @@ void host::RunSampler() {
 		if (nextUs <= nowUs) nextUs = nowUs + SampleIntervalUs;
 
 		clientIds.clear();
+		links.clear();
 		{
 			std::scoped_lock lock(m_Lock);
 			for (const auto& [clientId, value] : m_Peers) {
-				if (value.IsConnected) clientIds.push_back(clientId);
+				if (!value.IsConnected) continue;
+				clientIds.push_back(clientId);
+				if (value.Transfers != nullptr) links.emplace_back(clientId, value.Transfers);
 			}
 		}
+		for (const auto& [clientId, link] : links) {
+			net::session_stats session;
+			link->Pump(nowUs, m_Server->SessionStats(clientId, session) && session.HasRtt ? session.RttUs : 0);
+			m_Server->Flush(clientId);
+		}
+		links.clear();
 		stats.assign(clientIds.size(), {});
 		for (size_t index = 0; index < clientIds.size(); ++index) {
 			if (!m_Server->SessionStats(clientIds[index], stats[index])) clientIds[index] = 0;

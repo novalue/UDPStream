@@ -43,12 +43,23 @@ static void OnInterrupt(int) {
 static constexpr nv::FormatLiteral Usage =
 	"nvnet_cli: a server, a client, or a network impairment proxy\n"
 	"\n"
-	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P] [impairment]\n"
-	"  nvnet_cli client HOST[:PORT] [--tcp] [--name N] [--password P] [--forget] [--report] [traffic] [impairment]\n"
+	"  nvnet_cli server [--bind HOST] [--port N] [--udp | --tcp] [--password P] [files] [--push NAMES] [impairment]\n"
+	"  nvnet_cli client HOST[:PORT] [--tcp] [--name N] [--password P] [--forget] [--report] [files] [--upload NAMES]\n"
+	"                  [--download NAMES] [--list] [traffic] [impairment]\n"
 	"  nvnet_cli proxy LISTEN_PORT SERVER_HOST[:PORT] [impairment]\n"
 	"  nvnet_cli local [--port N] [--tcp] [--password P] [--clients N] [--report] [traffic] [impairment]\n"
 	"\n"
 	"  --report        clients tell the server what they measure; its lines show their losses, echoes and drift\n"
+	"\n"
+	"files: each side sends from its upload folder and receives into its download folder, a transfer cut by a lost session\n"
+	"resuming once the client joined again. The server keeps what it receives; one folder for both makes it downloadable.\n"
+	"  --upload-dir D    (client %^, server %^)\n"
+	"  --download-dir D  (client %^, server %^)\n"
+	"  --push NAMES      the server sends these to every client that joins\n"
+	"  --upload NAMES    the client sends these, then leaves once every transfer ended; NAMES: a,b,c or repeated\n"
+	"  --download NAMES  the client fetches these from the server's upload folder\n"
+	"  --list            the client shows the server's upload folder\n"
+	"  a client given files sends no traffic unless --rate is given\n"
 	"\n"
 	"local runs a server, the proxy in front of it and clients through the proxy, over UDP or TCP:\n"
 	"  --clients N     1 to 64 alike, named NAME-1, NAME-2... with a line for all and the server's for each (1)\n"
@@ -102,6 +113,13 @@ struct options {
 	bool IsQuiet = false;
 	// Local only: 0 when not given.
 	uint32_t Clients = 0;
+	// Empty: the default under FilesDirectory.
+	std::string UploadDir;
+	std::string DownloadDir;
+	std::vector<std::string> Pushes;
+	std::vector<std::string> Uploads;
+	std::vector<std::string> Downloads;
+	bool IsList = false;
 };
 
 static bool ParseNumber(std::string_view text, double& value) {
@@ -184,7 +202,8 @@ static client_impairment ImpairmentFor(const options& parsed, size_t index) {
 }
 
 static bool TakesValue(std::string_view name) {
-	for (const std::string_view known : { "bind", "name", "password", "type", "port", "rate", "size", "duration", "clients" }) {
+	for (const std::string_view known : { "bind", "name", "password", "type", "port", "rate", "size", "duration", "clients", "upload-dir",
+			 "download-dir", "push", "upload", "download" }) {
 		if (name == known) return true;
 	}
 	return IsImpairmentName(name);
@@ -203,6 +222,7 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 		else if (name == "forget") parsed.IsForget = true;
 		else if (name == "report") parsed.IsReport = true;
 		else if (name == "quiet") parsed.IsQuiet = true;
+		else if (name == "list") parsed.IsList = true;
 		else {
 			if (!TakesValue(name)) {
 				error = "unknown option --" + std::string(name);
@@ -218,6 +238,18 @@ static bool ParseOptions(int argc, char** argv, options& parsed, std::string& er
 			if (name == "bind") parsed.Bind = text;
 			else if (name == "name") parsed.Name = text;
 			else if (name == "password") parsed.Password = text;
+			else if (name == "upload-dir") parsed.UploadDir = text;
+			else if (name == "download-dir") parsed.DownloadDir = text;
+			else if (name == "push" || name == "upload" || name == "download") {
+				std::vector<std::string>& names = name == "push" ? parsed.Pushes : name == "upload" ? parsed.Uploads : parsed.Downloads;
+				for (const std::string_view item : SplitList(text)) {
+					if (!IsValidFileName(item)) {
+						error = "--" + std::string(name) + ": " + std::string(item) + " is not a file name (no folder, no reserved name)";
+						return false;
+					}
+					names.emplace_back(item);
+				}
+			}
 			else if (name == "type") {
 				parsed.Types.clear();
 				for (const std::string_view item : SplitList(text)) {
@@ -535,6 +567,53 @@ static nv::string Describe(const impairment& value) {
 	return text.Size() == 0 ? nv::string("none") : text;
 }
 
+// The folder given, or the default: the client's under FilesDirectory, the server's in its server folder.
+static std::filesystem::path FolderFor(const std::string& given, bool isServer, const char* name) {
+	if (!given.empty()) return std::filesystem::path(given);
+	const std::filesystem::path base = FilesDirectory();
+	if (base.empty()) return {};
+	return isServer ? base / "server" / name : base / name;
+}
+
+static bool HasClientFiles(const options& parsed) {
+	return !parsed.Uploads.empty() || !parsed.Downloads.empty() || parsed.IsList;
+}
+
+static void PrintFolders(const transfer_folders& folders) {
+	Print(nv::string::Format<"files: sent from %^, received into %^\n">(folders.Upload.empty() ? std::string("(none)") : PathText(folders.Upload),
+		folders.Download.empty() ? std::string("(none)") : PathText(folders.Download)));
+}
+
+// A line for each transfer under way.
+static void PrintTransfers(const std::vector<transfer_status>& transfers, bool isServer) {
+	for (const transfer_status& status : transfers) {
+		if (status.State != transfer_state::STARTING && status.State != transfer_state::ACTIVE) continue;
+		const bool isSend = status.Direction == transfer_direction::SEND;
+		nv::string line;
+		if (!isServer) line = nv::string::Format<"    %^ of %^">(isSend ? "upload" : status.IsPeerStarted ? "push" : "download", status.Name);
+		else if (!isSend) line = nv::string::Format<"    upload of %^ by %^">(status.Name, status.Peer);
+		else line = nv::string::Format<"    %^ of %^ %^ %^">(status.IsPeerStarted ? "download" : "push", status.Name, status.IsPeerStarted ? "by" : "to", status.Peer);
+		if (status.State == transfer_state::STARTING) line += ": starting";
+		else {
+			const double percent = status.Size != 0 ? 100.0 * static_cast<double>(status.Done) / static_cast<double>(status.Size) : 100.0;
+			line.AppendFormat<": %^ of %^ (%.0^\\%), %^">(SizeText(status.Done), SizeText(status.Size), percent, Rate(status.Rate));
+		}
+		line += '\n';
+		Print(line);
+	}
+	std::fflush(stdout);
+}
+
+static void PrintRemoteFiles(const remote_files& files) {
+	if (files.Error != transfer_error::NONE) Print(nv::string::Format<"the server's files: %^\n">(NameOf(files.Error)));
+	else if (files.Files.empty()) Print("the server's upload folder is empty\n");
+	else {
+		Print(nv::string::Format<"the server's files (%^):\n">(files.Files.size()));
+		for (const file_entry& file : files.Files) Print(nv::string::Format<"  %>10^  %^\n">(SizeText(file.Size), file.Name));
+	}
+	std::fflush(stdout);
+}
+
 static host_config MakeHostConfig(const options& parsed, uint16_t defaultPort) {
 	host_config config;
 	config.BindHost = parsed.Bind;
@@ -559,7 +638,10 @@ static int RunServer(const options& parsed) {
 	proxy front;
 	host server(log);
 	std::string error;
-	const host_config config = MakeHostConfig(parsed, DefaultPort);
+	host_config config = MakeHostConfig(parsed, DefaultPort);
+	config.UploadDir = FolderFor(parsed.UploadDir, true, "upload");
+	config.DownloadDir = FolderFor(parsed.DownloadDir, true, "download");
+	config.PushOnJoin = parsed.Pushes;
 	const net::crypto::identity_key identity = LoadServerIdentity();
 	const bool isStarted = parsed.IsImpaired ? StartBehindProxy(server, front, config, parsed.Up, parsed.Down, identity, error)
 											 : server.Start(config, identity, error);
@@ -567,13 +649,17 @@ static int RunServer(const options& parsed) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
+	PrintFolders(server.Folders());
 	if (front.IsRunning()) Print(nv::string::Format<"impairment proxy on %^, in front of the server\n">(front.Address().ToString()));
 	runner run(log, parsed);
 	std::vector<peer_info> peers;
+	std::vector<transfer_status> transfers;
 	path_counters counters[2];
 	while (run.Wait()) {
 		if (parsed.IsQuiet) continue;
 		PrintHost(run.Second(), server, peers);
+		server.Transfers(transfers);
+		PrintTransfers(transfers, true);
 		if (front.IsRunning()) PrintProxy(run.Second(), front, counters);
 	}
 	if (front.IsRunning()) StopBehindProxy(server, front);
@@ -612,8 +698,14 @@ static int RunClient(const options& parsed) {
 	config.Name = parsed.Name;
 	config.Password = parsed.Password;
 	config.Traffic = parsed.Traffic;
+	if (HasClientFiles(parsed) && parsed.Rates.empty()) config.Traffic.IsEnabled = false;
 	config.IsReporting = parsed.IsReport;
 	config.Hosts = &hosts;
+	config.UploadDir = FolderFor(parsed.UploadDir, false, "upload");
+	config.DownloadDir = FolderFor(parsed.DownloadDir, false, "download");
+	config.Uploads = parsed.Uploads;
+	config.Downloads = parsed.Downloads;
+	config.IsListing = parsed.IsList;
 
 	event_log log;
 	proxy front;
@@ -624,25 +716,45 @@ static int RunClient(const options& parsed) {
 		Report(nv::LogLevel::Issue, error);
 		return 1;
 	}
+	PrintFolders(join.Folders());
 	if (front.IsRunning()) {
 		Print(nv::string::Format<"impairment proxy on %^, to %^\n">(front.Address().ToString(), front.Server().ToString()));
 	}
 	runner run(log, parsed);
 	std::vector<sample> samples;
+	std::vector<transfer_status> transfers;
 	traffic_totals previous;
 	path_counters counters[2];
+	bool isListShown = false;
+	const bool isFileRun = HasClientFiles(parsed);
 	while (run.Wait()) {
 		const join_status status = join.Status();
+		join.Transfers(transfers);
 		if (!parsed.IsQuiet) {
 			join.History(samples);
 			PrintJoin(run.Second(), status, samples, previous);
+			PrintTransfers(transfers, false);
 			if (front.IsRunning()) PrintProxy(run.Second(), front, counters);
 		}
 		previous = status.Totals;
 		if (status.State == join_state::DISCONNECTED) break;
+		const remote_files files = join.RemoteFiles();
+		if (parsed.IsList && files.IsKnown && !isListShown) {
+			isListShown = true;
+			PrintRemoteFiles(files);
+		}
+		if (isFileRun && (!parsed.IsList || isListShown) && !join.IsTransferring()) break;
 	}
-	const int result = FinishJoin(join, run);
+	join.Transfers(transfers);
+	int result = FinishJoin(join, run);
 	if (front.IsRunning()) LeaveThroughProxy(join, front);
+	if (isFileRun) {
+		const size_t done = static_cast<size_t>(std::count_if(transfers.begin(), transfers.end(), [](const transfer_status& status) {
+			return status.State == transfer_state::DONE;
+		}));
+		if (!transfers.empty()) Print(nv::string::Format<"files: %^ of %^ transferred\n">(done, transfers.size()));
+		if (done != transfers.size() || (parsed.IsList && !isListShown)) result = 1;
+	}
 	return result;
 }
 
@@ -813,7 +925,10 @@ int main(int argc, char** argv) {
 	const std::string mode = argc >= 2 ? argv[1] : "";
 	if (mode != "server" && mode != "client" && mode != "proxy" && mode != "local") {
 		const bool isAsked = mode.empty() || mode == "--help" || mode == "-h";
-		Print(nv::string::Format<Usage>(ConfigDirectory().string()), isAsked ? stdout : stderr);
+		const auto folder = [](bool isServer, const char* name) { return PathText(FolderFor("", isServer, name)); };
+		Print(nv::string::Format<Usage>(folder(false, "upload"), folder(true, "upload"), folder(false, "download"), folder(true, "download"),
+				  ConfigDirectory().string()),
+			isAsked ? stdout : stderr);
 		return isAsked ? 0 : 2;
 	}
 	options parsed;
@@ -828,6 +943,18 @@ int main(int argc, char** argv) {
 	}
 	if ((HasTrafficLists(parsed) || HasImpairmentLists(parsed)) && mode != "local") {
 		Report(nv::LogLevel::Issue, "lists of values are for local");
+		return 2;
+	}
+	if (!parsed.Pushes.empty() && mode != "server") {
+		Report(nv::LogLevel::Issue, "--push is for server");
+		return 2;
+	}
+	if (HasClientFiles(parsed) && mode != "client") {
+		Report(nv::LogLevel::Issue, "--upload, --download and --list are for client");
+		return 2;
+	}
+	if ((!parsed.UploadDir.empty() || !parsed.DownloadDir.empty()) && mode != "server" && mode != "client") {
+		Report(nv::LogLevel::Issue, "--upload-dir and --download-dir are for server and client");
 		return 2;
 	}
 	std::signal(SIGINT, OnInterrupt);

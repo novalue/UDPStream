@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app_stats.h"
+#include "app_transfer.h"
 #include "network_server.h"
 #include "Tools/type_map.h"
 
@@ -37,6 +38,14 @@ struct host_config {
 	// Behind a relay such as the impairment proxy: the client's own address from the one the server sees, invalid when not
 	// known. Called from the server's threads while it runs.
 	std::function<net::endpoint(net::transport_type transport, const net::endpoint& seen)> ClientAddress;
+	// Files: the clients download and are pushed from UploadDir, and upload into DownloadDir; created when missing. Empty: not
+	// that way. The same folder for both makes what is uploaded downloadable.
+	std::filesystem::path UploadDir;
+	std::filesystem::path DownloadDir;
+	// Of an upload; 0 for no limit.
+	uint64_t MaxFileSize = 0;
+	// Files of UploadDir pushed to each client that joins.
+	std::vector<std::string> PushOnJoin;
 };
 
 struct peer_info {
@@ -81,13 +90,23 @@ public:
 	void TotalHistory(std::vector<sample>& output) const;
 	bool Kick(uint32_t clientId);
 
+	// Pushes a file of the upload folder to the client. Its transfer id, 0 with error.
+	uint32_t Push(uint32_t clientId, std::string_view name, std::string& error);
+	bool CancelTransfer(uint32_t clientId, uint32_t id);
+	// The transfers of the clients connected, then those of the clients gone, the last MaxFinishedTransfers.
+	void Transfers(std::vector<transfer_status>& output) const;
+	const transfer_folders& Folders() const noexcept { return m_Folders; }
+
 private:
 	struct peer {
 		peer_info Info;
 		bool IsConnected = false;
 		link_sampler Sampler;
 		history History{ PeerHistorySamples };
+		std::shared_ptr<transfer_link> Transfers;
 	};
+
+	std::shared_ptr<transfer_link> FindTransfers(uint32_t clientId) const;
 
 	void OnAuthenticate(net::server& owner, uint32_t clientId, const net::auth_request& request) override;
 	void OnConnected(net::server& owner, uint32_t clientId) override;
@@ -99,11 +118,13 @@ private:
 	nv::log_sink& m_LogSink;
 	nv::logger m_Log;
 	host_config m_Config;
+	transfer_folders m_Folders;
 	std::unique_ptr<net::server> m_Server;
 
 	mutable std::mutex m_Lock;
 	nv::map<uint32_t, peer, nv::MapKind::Unordered> m_Peers;
 	history m_Total;
+	std::deque<transfer_status> m_FinishedTransfers;
 
 	std::thread m_Sampler;
 	std::mutex m_StopLock;
